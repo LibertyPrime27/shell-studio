@@ -47,6 +47,7 @@ async function guarded(fn, label) {
 }
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const layersOf = (mm) => Math.max(1, Math.round(mm / (settings.layer_height || 0.2)));
+const wallsOn = () => settings.hole_mode === 'cut' && (settings.hole_walls || settings.rim_mode === 'inside');
 const stem = (p) => String(p || 'design').split(/[\\/]/).pop().replace(/\.[^.]+$/, '');
 const newId = () => 'd' + Math.random().toString(36).slice(2, 9);
 function slotLabel(i) {
@@ -272,7 +273,7 @@ function renderLibrary() {
 async function ensureView(view, force = false) {
   if (viewInfo[view] && !force) return viewInfo[view];
   const ov = encodeURIComponent(JSON.stringify((project.rim_overrides || []).filter(o => o.view === view)));
-  const info = await api(`/api/view_info?view=${view}&clearance=${settings.clearance}&rim_mode=${settings.rim_mode}&ov=${ov}`);
+  const info = await api(`/api/view_info?view=${view}&clearance=${settings.clearance}&rim_mode=${settings.rim_mode}&hole_walls=${wallsOn() ? 1 : 0}&hole_mode=${settings.hole_mode}&ov=${ov}`);
   viewInfo[view] = info;
   const [u0, v0, u1, v1] = info.bounds;
   const res = Math.max(0.06, Math.max(u1 - u0, v1 - v0) / 4096);
@@ -444,7 +445,7 @@ function drawView(view) {
   vt.tex.needsUpdate = true;
   const wctx = vt.wctx;   // hole-wall bands (from the server check)
   wctx.setTransform(1, 0, 0, 1, 0, 0); wctx.clearRect(0, 0, W, H);
-  if (settings.hole_mode === 'cut' && settings.rim_mode === 'inside') {
+  if (wallsOn()) {
     for (const d of project.decals) {
       if (d.view !== view || d.hidden) continue;
       for (const w of ((checks[d.id] || {}).walls || [])) { wctx.fillStyle = displayColor(d, w.color); wctx.fill(polyPath(w.polys, P), 'evenodd'); }
@@ -1396,16 +1397,17 @@ $('baseColor').onchange = () => { project.base_color = $('baseColor').value; mar
 function updateBase() { if (project.base_color) material.uniforms.baseColor.value.set(project.base_color); }
 function renderSettings() {
   [...$('holeMode').children].forEach(b => b.classList.toggle('on', b.dataset.mode === settings.hole_mode));
+  if (settings.rim_mode === 'inside') { settings.rim_mode = 'color'; settings.hole_walls = true; }   // older setting
   [...$('rimMode').children].forEach(b => b.classList.toggle('on', b.dataset.rim === settings.rim_mode));
+  $('holeWalls').checked = !!settings.hole_walls; $('holeWalls').disabled = settings.hole_mode !== 'cut';
   $('clearance').value = settings.clearance;
   $('layerH').value = settings.layer_height; $('defDepth').value = settings.default_depth;
   $('askFinish').checked = settings.ask_finish;
   $('brushSize').value = brushSize; $('sizeVal').textContent = brushSize.toFixed(1) + ' mm';
   $('depthHelp').textContent = `${settings.default_depth} mm of color = ${layersOf(settings.default_depth)} layers. More layers = stronger, more solid color.`;
   $('holeHelp').textContent = settings.hole_mode === 'cut'
-    ? ({ around: 'Designs run across the whole shell and leave a clean blank outline around every hole and raised rim.',
-         color: 'Designs run across the whole shell and color the raised rims; only the holes are left blank.',
-         inside: 'Color goes over raised rims and straight down the inside wall of every hole a design touches, as a solid band to the bottom edge (not under the shell).' }[settings.rim_mode])
+    ? 'Designs keep going past the holes. ' + (settings.hole_walls ? 'At each hole the color stops cleanly at the edge and runs straight down the wall. ' : 'A clean blank gap is left around each hole. ')
+      + (settings.rim_mode === 'around' ? 'Raised rims get a blank outline.' : 'Raised rims are colored.')
     : 'Nothing is cut around holes - designs over a hole get a red dashed outline and a warning. Edges at holes look rougher; "Leave holes blank" is cleaner.';
 }
 async function settingChanged(refetchViews) {
@@ -1414,8 +1416,9 @@ async function settingChanged(refetchViews) {
   markAll(); scheduleCheck();
   if (xrayOn) scheduleXray();
 }
-[...$('holeMode').children].forEach(b => b.onclick = () => { settings.hole_mode = b.dataset.mode; settingChanged(false); });
+[...$('holeMode').children].forEach(b => b.onclick = () => { settings.hole_mode = b.dataset.mode; settingChanged(true); });
 [...$('rimMode').children].forEach(b => b.onclick = () => { settings.rim_mode = b.dataset.rim; settingChanged(true); });
+$('holeWalls').onchange = () => { settings.hole_walls = $('holeWalls').checked; settingChanged(true); };
 $('clearance').addEventListener('change', () => { settings.clearance = Math.max(0, Math.min(5, parseFloat($('clearance').value) || 0)); settingChanged(true); });
 $('layerH').addEventListener('change', () => { settings.layer_height = Math.max(0.04, Math.min(0.4, parseFloat($('layerH').value) || 0.2)); settingChanged(false); });
 $('defDepth').addEventListener('change', () => { settings.default_depth = Math.max(0.2, Math.min(3, parseFloat($('defDepth').value) || 0.6)); settingChanged(false); });
@@ -1446,7 +1449,7 @@ function scheduleCheck() {
     try {
       checks = await api('/api/check', { project, settings });
       renderList(); renderProps();
-      if (settings.hole_mode === 'warn' || settings.rim_mode === 'inside') for (const v of Object.keys(viewTex)) viewTex[v].dirty = true;
+      if (settings.hole_mode === 'warn' || wallsOn()) for (const v of Object.keys(viewTex)) viewTex[v].dirty = true;
     } catch (e) { /* transient */ }
   }, 450);
 }

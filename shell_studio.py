@@ -88,7 +88,7 @@ REF_W = 100.0  # shapes are sent to the browser at this frame width (mm); the br
 SHAPE_CACHE: dict = {}
 MESH_CACHE: dict = {}
 EXCL_CACHE: dict = {}
-DEFAULT_SETTINGS = {"hole_mode": "cut", "clearance": 1.0, "rim_mode": "around", "layer_height": 0.2,
+DEFAULT_SETTINGS = {"hole_mode": "cut", "clearance": 1.0, "rim_mode": "around", "hole_walls": False, "layer_height": 0.2,
                     "default_depth": 0.6, "ask_finish": True, "default_finish": "inlay", "printer": "bambu"}
 
 
@@ -349,34 +349,51 @@ def hole_rim_flags(view: str, st: dict):
 WALL_MM = 0.8  # thickness of the colored sleeve inside a rim's hole (2 perimeters with a 0.4 mm nozzle)
 
 
+def walls_on(st: dict) -> bool:
+    return st.get("hole_mode", "cut") == "cut" and (bool(st.get("hole_walls")) or st.get("rim_mode") == "inside")
+
+
+def rims_outlined(st: dict) -> bool:
+    return st.get("rim_mode", "around") == "around"
+
+
 def exclusion(view: str, st: dict):
     """Area a design must stay out of: holes (+ their raised rims when going around them) + gap.
     'inside' mode: rim holes get no gap, so the color meets the colored inside wall."""
     from shapely.ops import unary_union
     ovkey = json.dumps(st.get("rim_overrides") or [], sort_keys=True)
-    key = (view, float(st["clearance"]), st["rim_mode"], ovkey)
+    key = (view, float(st["clearance"]), rims_outlined(st), walls_on(st), ovkey)
     if key not in EXCL_CACHE:
         h = holes_raw(view)
         gap = max(0.0, float(st["clearance"]))
-        if st["rim_mode"] == "around":
-            parts = [g for g in [h, rims(view, st)] if g is not None]
-            EXCL_CACHE[key] = unary_union(parts).buffer(gap, join_style=1) if parts else None
-        elif st["rim_mode"] == "inside" and h is not None:
-            EXCL_CACHE[key] = h   # no gap: the top color meets the colored hole walls
+        r = rims(view, st) if rims_outlined(st) else None
+        parts = []
+        if walls_on(st):
+            if h is not None:
+                parts.append(h)   # clean stop right at the hole edge: the color continues down the wall
+            if r is not None:
+                parts.append(unary_union([r, rim_holes(view, st)]).buffer(gap, join_style=1))
         else:
-            EXCL_CACHE[key] = h.buffer(gap, join_style=1) if h is not None else None
+            parts = [g.buffer(gap, join_style=1) for g in [h, r] if g is not None]
+        EXCL_CACHE[key] = unary_union(parts) if parts else None
     return EXCL_CACHE[key]
 
 
 def wall_layers(layers, view: str, st: dict):
     """'Color on and in holes': where a design reaches a hole, a solid band of its color runs straight down the
     hole's wall (WALL_MM thick, full shell thickness) - clean vertical color instead of jagged projected color."""
-    if st["hole_mode"] != "cut" or st["rim_mode"] != "inside":
+    if not walls_on(st):
         return []
     rh = holes_raw(view)
     if rh is None:
         return []
-    key = ("wallring", view)
+    if rims_outlined(st):   # holes whose rims are left as a blank outline don't get colored walls
+        rimmed = rim_holes(view, st)
+        if rimmed is not None:
+            rh = rh.difference(rimmed.buffer(0.05))
+            if rh.is_empty:
+                return []
+    key = ("wallring", view, rh.wkb_hex[:64], round(rh.area, 2))
     ring = EXCL_CACHE.get(key)
     if ring is None:
         from shapely.ops import unary_union
@@ -566,9 +583,9 @@ def api_view_info(q, _b):
         m.need_model()
         view = q.get("view", ["top"])[0]
         st = settings()
-        for k in ("clearance", "rim_mode"):
+        for k in ("clearance", "rim_mode", "hole_walls", "hole_mode"):
             if k in q:
-                st[k] = float(q[k][0]) if k == "clearance" else q[k][0]
+                st[k] = float(q[k][0]) if k == "clearance" else (q[k][0] == "1" if k == "hole_walls" else q[k][0])
         if "ov" in q:
             try:
                 st["rim_overrides"] = json.loads(q["ov"][0])
@@ -803,7 +820,7 @@ def api_check(_q, b):
                 layers = place_layers(layers, dec)
                 ex = exclusion(dec["view"], st)
                 out[dec["id"]] = {"overlap_mm2": round(sum(g.intersection(ex).area for _, g in layers), 2) if ex is not None else 0.0}
-                if st["hole_mode"] == "cut" and st["rim_mode"] == "inside" and colored_style(dec) and not dec.get("hidden"):
+                if walls_on(st) and colored_style(dec) and not dec.get("hidden"):
                     fl, _ = decal_geometry(dec, st)
                     out[dec["id"]]["walls"] = [{"color": c, "polys": geom_to_json(w, 0.05)} for c, w in wall_layers(fl, dec["view"], st)]
             except Exception as e:

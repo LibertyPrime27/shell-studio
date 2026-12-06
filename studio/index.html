@@ -69,12 +69,13 @@
         <button data-mode="warn" title="Don't cut anything - just warn when a design crosses a hole">Just warn me</button>
       </div>
       <div id="rimBox">
-        <div class="muted small" style="margin-top:8px">Around the holes (and raised rims like thumbstick rings):</div>
+        <div class="muted small" style="margin-top:8px">Raised rims around holes (like thumbstick rings):</div>
         <div class="seg" id="rimMode">
-          <button data-rim="around" title="Leave a clean blank outline around holes and their raised rims">Outline holes</button>
-          <button data-rim="color" title="Color right up to the holes, over the raised rims">Color rims</button>
-          <button data-rim="inside" title="Color over the rims and straight down inside every hole the design touches (a clean solid band to the bottom edge, not under the shell)">Color on and in holes</button>
+          <button data-rim="around" title="Leave a clean blank outline around raised rims">Outline rims</button>
+          <button data-rim="color" title="Color over the raised rims">Color rims</button>
         </div>
+        <label class="field check" style="margin-top:8px"><input id="holeWalls" type="checkbox"> Color down inside the holes</label>
+        <div class="muted small">On: the color stops cleanly at each hole's edge and runs straight down its wall (not under the shell). Off: a blank gap is left around holes.</div>
       </div>
       <div class="row"><button id="rimEditBtn" class="toggle" title="Click holes on the model to switch their raised rim on or off">Fix rims: click holes</button><span id="rimEditInfo" class="muted small"></span></div>
       <label class="field">Gap around holes <input id="clearance" type="number" min="0" max="5" step="0.1"> mm</label>
