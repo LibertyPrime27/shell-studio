@@ -228,19 +228,18 @@ def geom_layers_to_svg(layers, frame_w: float, frame_h: float) -> str:
 
 
 def trace_image(m, path: str, colors: int = 1, remove_bg: bool = True, threshold: int = 128,
-                invert: bool = False, smooth: float = 0.3, width_mm: float = 100.0, color: str | None = None,
+                invert: bool = False, smooth: float = 0.0, width_mm: float = 100.0, color: str | None = None,
                 snap: bool = True):
-    """Trace a bitmap into vector shapes in the loaded filament colors.
+    """Trace a bitmap into vector shapes that follow the image's own edges (smooth 0 = exact,
+    up to 1 = round off jaggies). Thin-detail filtering happens later, at the design's real size.
     Returns (svg_text, layers, frame_w, frame_h)."""
     from PIL import Image
     with Image.open(path) as im:
         w, h = im.size
-    layers = m.image_layers(str(path), width_mm, int(colors), None, bool(remove_bg), int(threshold), bool(invert), snap)
+    layers = m.image_layers(str(path), width_mm, int(colors), None, bool(remove_bg), int(threshold), bool(invert),
+                            snap, smooth=float(smooth or 0), nozzle=False)
     if int(colors) == 1:
         layers = [(m.slot_color(m.slot_index(color or "#FFFFFF")), g) for _, g in layers]
-    if smooth > 0:  # round off pixel stair-steps
-        r = smooth
-        layers = [(c, g.buffer(r, join_style=1).buffer(-r, join_style=1).simplify(smooth * 0.5)) for c, g in layers]
     fh = width_mm * h / w
     return geom_layers_to_svg(layers, width_mm, fh), layers, width_mm, fh
 

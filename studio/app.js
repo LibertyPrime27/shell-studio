@@ -835,7 +835,7 @@ async function runImport(a, drop) {
   const isImg = a.kind === 'image', isMesh = a.kind === 'mesh';
   const fc = fileColors(a);
   const det = a.detected || { count: 1, colors: [] };
-  const params = isImg ? { colors: Math.max(2, Math.min(6, det.count || 2)), color: det.colors[0] ? snap(det.colors[0]) : accentColor(), remove_bg: true, threshold: 128, invert: false, smooth: 0.3 }
+  const params = isImg ? { colors: Math.max(2, Math.min(6, det.count || 2)), color: det.colors[0] ? snap(det.colors[0]) : accentColor(), remove_bg: true, threshold: 128, invert: false, smooth: 0 }
     : { color: fc.length === 1 ? snap(fc[0]) : accentColor() };
   let colorMode = isImg ? (det.count > 1 ? 'match' : 'one') : (fc.length > 1 ? 'match' : (isMesh && !fc.length ? 'one' : 'match'));
   let finish = settings.default_finish || 'inlay';
@@ -873,7 +873,9 @@ function importDialog(a, params, finish, depth, colorMode) {
       $('impOrig').src = a.url;
       $('tColors').value = String(Math.max(2, Math.min(6, params.colors)));
       $('tRemoveBg').checked = params.remove_bg; $('tInvert').checked = params.invert;
-      $('tThreshold').value = params.threshold; $('tSmooth').value = params.smooth;
+      $('tThreshold').value = params.threshold;
+      $('tSmoothOn').checked = params.smooth > 0; $('tSmooth').value = params.smooth > 0 ? params.smooth : 0.4;
+      $('tSmoothRow').hidden = !(params.smooth > 0);
     }
     let srcSvg = '', srcColors = [], mapping = {}, pTimer = null;
     const userPicked = {};   // colors the user mapped by hand (kept across re-traces)
@@ -914,7 +916,9 @@ function importDialog(a, params, finish, depth, colorMode) {
           let r;
           if (isImg) {
             params.remove_bg = $('tRemoveBg').checked; params.invert = $('tInvert').checked;
-            params.threshold = +$('tThreshold').value; params.smooth = +$('tSmooth').value;
+            params.threshold = +$('tThreshold').value;
+            $('tSmoothRow').hidden = !$('tSmoothOn').checked;
+            params.smooth = $('tSmoothOn').checked ? +$('tSmooth').value : 0;
             const n = colorMode === 'one' ? 1 : +$('tColors').value;
             r = await api('/api/trace', { asset: a.asset, params: { ...params, colors: n, mode: colorMode === 'one' ? 'match' : 'keep' } });
           } else {
@@ -941,7 +945,7 @@ function importDialog(a, params, finish, depth, colorMode) {
     };
     [...$('impColorMode').children].forEach(b => b.onclick = () => setMode(b.dataset.cm));
     $('impOneColor').onchange = refresh;
-    if (isImg) ['tColors', 'tRemoveBg', 'tInvert', 'tThreshold', 'tSmooth'].forEach(id => $(id).oninput = $(id).onchange = refresh);
+    if (isImg) ['tColors', 'tRemoveBg', 'tInvert', 'tThreshold', 'tSmoothOn', 'tSmooth'].forEach(id => $(id).oninput = $(id).onchange = refresh);
     setMode(colorMode);
     const setFinish = (f) => {
       finish = f;

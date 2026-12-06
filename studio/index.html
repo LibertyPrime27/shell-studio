@@ -211,7 +211,8 @@
       <label class="field check"><input id="tRemoveBg" type="checkbox"> Remove background</label>
       <label class="field check"><input id="tInvert" type="checkbox"> Invert</label>
       <label class="field">Threshold <input id="tThreshold" type="range" min="10" max="245"></label>
-      <label class="field">Smoothing <input id="tSmooth" type="range" min="0" max="1.5" step="0.05"></label>
+      <label class="field check" title="Off: the outline follows the image exactly, rough edges included. On: rounds off jagged or pixelated edges."><input id="tSmoothOn" type="checkbox"> Smooth edges <span class="muted small">(off = exactly like the image)</span></label>
+      <label class="field" id="tSmoothRow">Smoothing <input id="tSmooth" type="range" min="0.1" max="1" step="0.05"></label>
     </div>
     <div id="impMeshInfo" class="muted small"></div>
     <div id="impColors">

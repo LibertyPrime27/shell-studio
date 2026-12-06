@@ -453,63 +453,208 @@ def add_text(text: str, view: str = "top", center_px=None, height_mm: float = 8.
                        style, depth_mm)
 
 
-def image_layers(path: str, width_mm: float = 40.0, colors: int = 1, color_map=None,
-                 remove_background: bool = True, threshold: int = 128, invert: bool = False, snap: bool = True):
-    """Image file -> [(color, geometry centered on 0,0 in mm)]."""
+TRACE_MAX_SRC = 3000   # bigger images are traced at this size (long side)
+TRACE_WORK = 6000      # edges are found on a grid this fine (long side) for sub-pixel accuracy
+
+
+def _class_memberships(P, C):
+    """P (N,3) pixels, C (n,3) class colors -> (N,n) float32 memberships summing to 1.
+    A pixel belongs to its nearest class; an edge pixel that is a blend of two classes (anti-aliasing)
+    is split between them by how much of each it holds - that is where the real edge runs inside it."""
+    n, N = len(C), len(P)
+    out = np.zeros((N, n), np.float32)
+    if n == 1:
+        out[:] = 1.0
+        return out
+    C = np.asarray(C, np.float32)
+    CC = C @ C.T
+    dg = np.diag(CC).copy()
+    L2 = np.maximum(dg[:, None] + dg[None, :] - 2 * CC, 1.0)
+    for s in range(0, N, 300000):
+        p = P[s:s + 300000]
+        ar = np.arange(len(p))
+        G = p @ C.T
+        d2 = (p * p).sum(1)[:, None] - 2 * G + dg[None]
+        a = d2.argmin(1)
+        La = L2[a]
+        traw = (G - G[ar, a][:, None] - CC[a] + dg[a][:, None]) / La
+        tc = np.clip(traw, 0.0, 1.0)
+        res = d2[ar, a][:, None] - tc * La * (2 * traw - tc)   # distance left after explaining p as a blend
+        res[ar, a] = np.inf
+        b = res.argmin(1)
+        t = tc[ar, b]
+        t = np.where(res[ar, b] < 0.0625 * La[ar, b], np.minimum(t, 0.5), 0.0)  # only real blends of the two
+        o = out[s:s + len(p)]
+        o[ar, a] = 1.0 - t
+        o[ar, b] += t
+    return out
+
+
+def _field_to_polys(M, scale_xy, offset_xy, min_area_px=2.0):
+    """Soft field (H,W, 0..1, edge at 0.5) -> shapely geometry. The field is upsampled with linear
+    interpolation before tracing, so the outline follows the image's edges to a fraction of a pixel.
+    Output coords: x = X*sx + ox, y = Y*sy + oy where X,Y are source pixel coords (edge-aligned)."""
+    import cv2
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    from shapely import affinity
+    pad = 2
+    Mp = np.pad(M, pad)
+    H, W = Mp.shape
+    f = float(max(1.0, min(4.0, TRACE_WORK / max(H, W))))
+    Wf, Hf = max(1, round(W * f)), max(1, round(H * f))
+    fx, fy = Wf / W, Hf / H
+    up = cv2.resize((np.clip(Mp, 0, 1) * 255).round().astype(np.uint8), (Wf, Hf), interpolation=cv2.INTER_LINEAR)
+    binm = (up >= 128).astype(np.uint8)
+    del up
+    contours, hier = cv2.findContours(binm, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    del binm
+    if not contours:
+        return None
+    hier = hier[0]
+    min_a = min_area_px * fx * fy
+    polys = []
+    for i, c in enumerate(contours):
+        if hier[i][3] != -1 or len(c) < 3:
+            continue
+        holes = []
+        ch = hier[i][2]
+        while ch != -1:
+            if len(contours[ch]) >= 3:
+                holes.append(contours[ch][:, 0, :].astype(float))
+            ch = hier[ch][0]
+        pg = Polygon(c[:, 0, :].astype(float), holes)
+        if not pg.is_valid:
+            pg = pg.buffer(0)
+        if not pg.is_empty and pg.area >= min_a:
+            polys.append(pg)
+    if not polys:
+        return None
+    g = unary_union(polys)
+    # contours run through the centers of the edge cells: push out half a cell to the real edge,
+    # then drop the grid's own stair-steps (well under a source pixel)
+    g = g.simplify(0.45, preserve_topology=True).buffer(0.5, join_style=2, mitre_limit=2.5)
+    if g.is_empty:
+        return None
+    # working cell center X -> source pixel edge coords: (X + 0.5) / f, minus the padding
+    sx, sy = scale_xy
+    ox, oy = offset_xy
+    return affinity.affine_transform(g, [sx / fx, 0, 0, sy / fy,
+                                         ox + sx * (0.5 / fx - pad), oy + sy * (0.5 / fy - pad)])
+
+
+def trace_bitmap(path: str, width_mm: float = 40.0, colors: int = 1, color_map=None,
+                 remove_background: bool = True, threshold: int = 128, invert: bool = False,
+                 snap: bool = True, smooth: float = 0.0):
+    """Image file -> [(color, geometry centered on 0,0 in mm)] that follows the image's own edges
+    (to a fraction of a pixel). smooth 0 = exact; 0..1 rounds off jaggies in the image itself."""
+    import cv2
     from PIL import Image
     p = Path(str(path).strip().strip('"')).expanduser()
     if not p.is_file():
         raise ToolError(f"[FILE_NOT_FOUND] {p}")
-    im = Image.open(p).convert("RGBA")
-    scale = 1000 / max(im.size)
-    im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))), Image.LANCZOS)
-    arr = np.array(im)
-    rgb = arr[..., :3].astype(np.int32)
-    has_alpha = (arr[..., 3] < 250).any()
-    fg = arr[..., 3] > 127
-    if remove_background and not has_alpha:
-        corners = np.stack([rgb[0, 0], rgb[0, -1], rgb[-1, 0], rgb[-1, -1], rgb[0, rgb.shape[1] // 2],
-                            rgb[-1, rgb.shape[1] // 2]])
-        bg = np.median(corners, 0)
-        fg = np.abs(rgb - bg).sum(-1) > 60
+    im = Image.open(p)
+    im.load()
+    im = im.convert("RGBA")
+    if max(im.size) > TRACE_MAX_SRC:
+        k = TRACE_MAX_SRC / max(im.size)
+        im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+    arr = np.asarray(im)
+    H, W = arr.shape[:2]
+    rgb = arr[..., :3].astype(np.float32)
+    alpha = arr[..., 3].astype(np.float32) / 255.0
+    has_alpha = bool((arr[..., 3] < 250).any())
     colors = int(max(1, min(colors, 8, MAX_SLOTS - 1)))
-    mmpp = width_mm / arr.shape[1]
-    layers = []
-    if colors == 1:
-        gray = rgb @ np.array([0.299, 0.587, 0.114])
-        mask = fg if (has_alpha or remove_background) else (gray < threshold)
-        if invert:
-            mask = ~mask
-        c = hexcolor(color_map[0]) if color_map else "#FFFFFF"
-        layers.append((c, mask))
-    else:
-        pix = rgb[fg].astype(np.uint8)
+    # "pure" pixels (not on an edge) pick the palette, so edge blends don't become colors of their own
+    u8 = arr[..., :3]
+    k3 = np.ones((3, 3), np.uint8)
+    rng_ = (cv2.dilate(u8, k3).astype(np.int16) - cv2.erode(u8, k3).astype(np.int16)).sum(-1)
+    flat = rng_ < 45
+    fields: list[tuple[str, np.ndarray]] = []   # (color, membership field)
+
+    def palette(sample_mask, k):
+        pix = rgb[sample_mask]
+        if len(pix) < 20:
+            pix = rgb[sample_mask | (alpha > 0.5)] if has_alpha else rgb.reshape(-1, 3)
         if len(pix) == 0:
             raise ToolError("[EMPTY_IMAGE] Nothing left after removing the background.")
-        pal, lab = kmeans_colors(pix.astype(float), colors)
-        order = np.argsort(pal @ np.array([0.299, 0.587, 0.114]))  # darkest first
-        full = np.full(fg.shape, -1)
-        full[fg] = lab
+        if len(pix) > 200000:
+            pix = pix[np.random.default_rng(0).choice(len(pix), 200000, replace=False)]
+        pal, _ = kmeans_colors(pix.astype(float), min(k, max(1, len(np.unique(pix.astype(np.uint8), axis=0)))))
+        return pal[np.argsort(pal @ np.array([0.299, 0.587, 0.114]))]   # darkest first
+
+    kc = colors if colors > 1 else 3          # one color: still read the edges against every color in it
+    if has_alpha:
+        pal = palette((alpha > 0.98) & flat, kc)
+        Mm = _class_memberships(rgb.reshape(-1, 3), pal).reshape(H, W, -1) * alpha[..., None]
+        fg_fields = [Mm[..., i] for i in range(len(pal))]
+        bg_field = 1.0 - alpha
+    elif remove_background:
+        edge = np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]])
+        bg = np.median(edge, 0)
+        far = np.abs(rgb - bg).sum(-1) > 60
+        pal = palette(far & flat, kc)
+        Mm = _class_memberships(rgb.reshape(-1, 3), np.vstack([bg[None], pal])).reshape(H, W, -1)
+        fg_fields = [Mm[..., i + 1] for i in range(len(pal))]
+        bg_field = Mm[..., 0]
+    elif colors == 1:   # plain threshold on brightness (edge exactly where it crosses the threshold)
+        gray = rgb @ np.array([0.299, 0.587, 0.114], np.float32)
+        fgf = 0.5 + (float(threshold) - gray) / 510.0
+        pal = None
+        fg_fields, bg_field = [fgf], 1.0 - fgf
+    else:
+        pal = palette(flat, kc)
+        Mm = _class_memberships(rgb.reshape(-1, 3), pal).reshape(H, W, -1)
+        fg_fields = [Mm[..., i] for i in range(len(pal))]
+        bg_field = None
+    if colors == 1:
+        one = bg_field if invert and bg_field is not None else np.sum(fg_fields, axis=0)
+        c = hexcolor(color_map[0]) if color_map else "#FFFFFF"
+        fields.append((c, one))
+    else:
         merged: dict[str, np.ndarray] = {}
-        for rank, k in enumerate(order):
-            mask = full == k
-            if mask.sum() < 20:
+        for rank, fld in enumerate(fg_fields):
+            if float(fld.sum()) < 20:
                 continue
-            c = hexcolor(color_map[rank]) if color_map and rank < len(color_map) else "#%02X%02X%02X" % tuple(pal[k])
+            c = hexcolor(color_map[rank]) if color_map and rank < len(color_map) else "#%02X%02X%02X" % tuple(pal[rank])
             if snap:
                 c = slot_color(slot_index(c))  # only colors that are actually loaded
-            merged[c] = (merged[c] | mask) if c in merged else mask
-        layers += list(merged.items())
+            merged[c] = (merged[c] + fld) if c in merged else fld
+        fields = list(merged.items())
+    if smooth and smooth > 0:   # optional: round off jaggies that are in the image itself
+        sig = float(min(smooth, 1.0)) * max(2.0, max(W, H) / 300.0)
+        fields = [(c, cv2.GaussianBlur(np.ascontiguousarray(f, np.float32), (0, 0), sig)) for c, f in fields]
+    mmpp = width_mm / W
     out = []
-    for c, mask in layers:
-        g = mask_to_polys(np.pad(mask, 4), mmpp)
-        if g is not None:
+    for c, fld in fields:
+        g = _field_to_polys(np.asarray(fld, np.float32), (mmpp, -mmpp), (-W / 2 * mmpp, H / 2 * mmpp))
+        if g is not None and not g.is_empty:
+            out.append((c, g))
+    if not out:
+        raise ToolError("[EMPTY_IMAGE] No shapes found in the image. Try Remove background, Invert, or the threshold.")
+    return out
+
+
+def image_layers(path: str, width_mm: float = 40.0, colors: int = 1, color_map=None,
+                 remove_background: bool = True, threshold: int = 128, invert: bool = False, snap: bool = True,
+                 smooth: float = 0.0, nozzle: bool = True):
+    """Image file -> [(color, geometry centered on 0,0 in mm)]. nozzle=True drops details too thin to print
+    at this size (leave it off when the shapes get scaled later; they're filtered at their final size)."""
+    layers = trace_bitmap(path, width_mm, colors, color_map, remove_background, threshold, invert, snap, smooth)
+    if not nozzle:
+        return layers
+    from shapely.geometry import MultiPolygon
+    out = []
+    r = MIN_FEATURE / 2
+    for c, g in layers:
+        g = g.buffer(-r, join_style=2).buffer(r, join_style=2)
+        if g.geom_type == "MultiPolygon":
+            g = MultiPolygon([q for q in g.geoms if q.area > 0.15])
+        if not g.is_empty:
             out.append((c, g))
     if not out:
         raise ToolError("[EMPTY_IMAGE] No printable shapes found (too small/thin?). Try a larger width_mm, colors=1, or threshold.")
     return out
-
-
 
 
 def add_image(path: str, view: str = "top", center_px=None, width_mm: float = 40.0, colors: int = 1,
@@ -1172,15 +1317,30 @@ def svg_layers(svg: str, width_mm: float = 40.0, snap: bool = True):
         stroke = el.stroke if el.stroke is not None and el.stroke.value is not None else None
         rings = []
         for sp in path.as_subpaths():
-            sp = se.Path(sp)
-            n = max(8, int(sp.length(error=1e-2) * k / 0.15) if sp.length(error=1e-2) else 8)
-            pts = [tr(pt.x, pt.y) for pt in (sp.point(t) for t in np.linspace(0, 1, min(n, 4000)))]
+            pts = []
+            for seg in sp:   # straight segments keep their exact corners; curves are sampled finely
+                if isinstance(seg, se.Move):
+                    if seg.end is not None:
+                        pts.append(tr(seg.end.x, seg.end.y))
+                elif isinstance(seg, (se.Line, se.Close)):
+                    if seg.end is not None:
+                        pts.append(tr(seg.end.x, seg.end.y))
+                else:
+                    try:
+                        ln = seg.length(error=1e-3) * k
+                    except Exception:
+                        ln = 0
+                    n = int(min(2000, max(4, ln / 0.08)))
+                    pts += [tr(q.x, q.y) for q in (seg.point(t) for t in np.linspace(0, 1, n + 1)[1:])]
+            if len(pts) >= 2 and np.allclose(pts[0], pts[-1]):
+                pts = pts[:-1]
             rings.append(pts)
         if fill is not None and str(fill).lower() not in ("none", "transparent"):
             polys = [Polygon(r).buffer(0) for r in rings if len(r) >= 3]
-            g = None
-            for pg in polys:  # even-odd: holes punch through
-                g = pg if g is None else g.symmetric_difference(pg)
+            while len(polys) > 1:  # even-odd: holes punch through (pairwise, so many rings stay fast)
+                polys = [polys[i].symmetric_difference(polys[i + 1]) if i + 1 < len(polys) else polys[i]
+                         for i in range(0, len(polys), 2)]
+            g = polys[0] if polys else None
             if g is not None and not g.is_empty:
                 c = "#%02X%02X%02X" % (fill.red, fill.green, fill.blue)
                 c = _snap(c) if snap else c

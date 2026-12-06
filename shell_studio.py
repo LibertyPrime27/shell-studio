@@ -222,7 +222,7 @@ def source_layers(dec: dict, width_mm: float):
         p = asset_path(dec["asset"])
         _, layers, fw, fh = se.trace_image(m, str(p), prm.get("colors", 1), prm.get("remove_bg", True),
                                            prm.get("threshold", 128), prm.get("invert", False),
-                                           prm.get("smooth", 0.3), width_mm, prm.get("color"), snap)
+                                           prm.get("smooth", 0) or 0, width_mm, prm.get("color"), snap)
     elif kind == "text":
         base = m.text_layers(prm.get("text", "TEXT") or "TEXT", 10.0, prm.get("color", "#FFFFFF"),
                              prm.get("font", "arialbd.ttf"))
@@ -660,7 +660,7 @@ def api_trace(_q, b):
         m = eng()
         svg, layers, fw, fh = se.trace_image(m, str(asset_path(b["asset"])), int(prm.get("colors", 1)),
                                              bool(prm.get("remove_bg", True)), int(prm.get("threshold", 128)),
-                                             bool(prm.get("invert", False)), float(prm.get("smooth", 0.3)),
+                                             bool(prm.get("invert", False)), float(prm.get("smooth", 0) or 0),
                                              REF_W, prm.get("color"), prm.get("mode", "match") != "keep")
     out = {"svg": svg, "colors": [c for c, _ in layers], "frame": [fw, fh]}
     if b.get("save"):
