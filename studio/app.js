@@ -73,6 +73,31 @@ function slotOptions(sel, cur) {
   slots.forEach((s, i) => { const o = document.createElement('option'); o.value = s[1]; o.textContent = slotName(i); if (cur && s[1].toUpperCase() === cur.toUpperCase()) o.selected = true; sel.appendChild(o); });
 }
 const swatch = (c) => `<span class="sw" style="background:${c}"></span>`;
+function rawColor(hex) {   // filament color as shown on screen (the renderer writes colors without conversion)
+  const n = parseInt(hex.slice(1), 16);
+  return new THREE.Color().setRGB(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, THREE.LinearSRGBColorSpace);
+}
+function toLab(hex) {   // sRGB hex -> CIE Lab (for color distances that match what the eye sees)
+  const v = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(c => (c > 0.04045 ? ((c + 0.055) / 1.055) ** 2.4 : c / 12.92));
+  const [r, g, b] = v;
+  const f = (t) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  const x = f((r * 0.4124 + g * 0.3576 + b * 0.1805) / 0.95047), y = f(r * 0.2126 + g * 0.7152 + b * 0.0722), z = f((r * 0.0193 + g * 0.1192 + b * 0.9505) / 1.08883);
+  return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+}
+const labDist = (a, b) => { const p = toLab(a), q = toLab(b); return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]); };
+function matchColors(colors) {   // each file color -> a filament slot; different colors get different slots when possible
+  const out = {}, usedSlots = new Set(), pairs = [];
+  colors.forEach(c => slots.forEach((s, i) => pairs.push([labDist(c, s[1]), c, i])));
+  pairs.sort((a, b) => a[0] - b[0]);
+  for (const [, c, i] of pairs) if (!(c in out) && !usedSlots.has(i)) { out[c] = slots[i][1]; usedSlots.add(i); }
+  for (const c of colors) if (!(c in out)) out[c] = snap(c);   // more colors than slots: share the nearest
+  return out;
+}
+function recolorSvg(svg, map) { return svg.replace(/fill="(#[0-9a-fA-F]{6})"/g, (m, c) => `fill="${map[c.toUpperCase()] || c}"`); }
+const colorName = (hex) => {
+  const names = { red: '#E02020', orange: '#F08020', yellow: '#F0D020', green: '#20A040', cyan: '#20C0E0', blue: '#2050E0', purple: '#8030C0', pink: '#F070B0', white: '#FFFFFF', gray: '#808080', black: '#151515', brown: '#7A4A20', gold: '#D4AF37' };
+  return Object.entries(names).sort((a, b) => labDist(hex, a[1]) - labDist(hex, b[1]))[0][0];
+};
 
 // ------------------------------------------------------------------ three.js scene
 const canvas = $('three');
@@ -238,7 +263,8 @@ function renderLibrary() {
 }
 async function ensureView(view, force = false) {
   if (viewInfo[view] && !force) return viewInfo[view];
-  const info = await api(`/api/view_info?view=${view}&clearance=${settings.clearance}&rim_mode=${settings.rim_mode}`);
+  const ov = encodeURIComponent(JSON.stringify((project.rim_overrides || []).filter(o => o.view === view)));
+  const info = await api(`/api/view_info?view=${view}&clearance=${settings.clearance}&rim_mode=${settings.rim_mode}&ov=${ov}`);
   viewInfo[view] = info;
   const [u0, v0, u1, v1] = info.bounds;
   const res = Math.max(0.06, Math.max(u1 - u0, v1 - v0) / 4096);
@@ -368,8 +394,18 @@ function drawView(view) {
       const groups = {};
       s.layers.forEach((L, li) => L.polys.forEach((poly, pi) => { (groups[cols[li][pi]] = groups[cols[li][pi]] || []).push(poly); }));
       for (const [c, polys] of Object.entries(groups)) {
+        const path = polyPath(polys, P, (x, y) => toUV(d, x * k, y * k));
         ctx.fillStyle = displayColor(d, c);
-        ctx.fill(polyPath(polys, P, (x, y) => toUV(d, x * k, y * k)), 'evenodd');
+        if (d.style === 'raised') {   // drop shadow: looks like it stands out
+          ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 0.5 / res; ctx.shadowOffsetX = 0.35 / res; ctx.shadowOffsetY = 0.35 / res;
+          ctx.fill(path, 'evenodd'); ctx.restore();
+        } else ctx.fill(path, 'evenodd');
+        if (d.style === 'engrave') {   // inner shadow: looks sunk in
+          ctx.save(); ctx.clip(path, 'evenodd');
+          ctx.shadowColor = 'rgba(0,0,0,0.75)'; ctx.shadowBlur = 0.5 / res; ctx.shadowOffsetX = 0.4 / res; ctx.shadowOffsetY = 0.4 / res;
+          const inv = new Path2D(); inv.rect(-1e5, -1e5, 2e5, 2e5); inv.addPath(path);
+          ctx.fillStyle = '#000'; ctx.fill(inv, 'evenodd'); ctx.restore();
+        }
         if (!isSlot(c) && !(d.style === 'engrave' && !d.fill)) {   // not a loaded filament yet: hatch it
           ctx.save(); ctx.strokeStyle = '#ff40a0'; ctx.lineWidth = Math.max(1, 0.25 / res); ctx.setLineDash([6, 4]);
           ctx.stroke(polyPath(polys, P, (x, y) => toUV(d, x * k, y * k))); ctx.restore();
@@ -386,7 +422,7 @@ function drawView(view) {
     ctx.restore();
   }
   const prim = selected();
-  if (info && info.rims && info.rims.length && prim && prim.view === view) {
+  if (info && info.rims && info.rims.length && ((prim && prim.view === view) || rimEdit)) {
     ctx.save(); ctx.strokeStyle = settings.rim_mode === 'around' ? '#ffffff55' : '#ffd84d66'; ctx.lineWidth = Math.max(1, 0.2 / res); ctx.setLineDash([4, 4]);
     ctx.stroke(polyPath(info.rims, P)); ctx.restore();
   }
@@ -415,8 +451,38 @@ function outlineFrame(ctx, d, P, color, dash) {
   ctx.beginPath(); framePts(d).forEach(([u, v], j) => { const [x, y] = P(u, v); j ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
   ctx.closePath(); ctx.stroke(); ctx.restore();
 }
-function handleSize(d) { const [w, h] = frameSize(d); return Math.max(1.6, Math.min(4, Math.min(w, h) * 0.08)); }
-function rotKnob(d) { const [, h] = frameSize(d); return toUV(d, 0, h / 2 + handleSize(d) * 2.6); }
+function mmPerPx() {   // size of one screen pixel at the model, in mm
+  const dist = camera.position.distanceTo(controls.target);
+  return 2 * dist * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, canvas.clientHeight);
+}
+function handleSize() { return Math.max(0.4, Math.min(25, 9 * mmPerPx())); }
+function rotKnob(d) { const [, h] = frameSize(d); return toUV(d, 0, h / 2 + 30 * mmPerPx()); }
+function screenOfView(view, u, v) {   // where a view point is on screen (on the surface, or the model's mid-plane)
+  const info = viewInfo[view]; if (!info) return null;
+  const U = new THREE.Vector3(...info.U), V = new THREE.Vector3(...info.V), D = new THREE.Vector3(...info.D);
+  const base = U.clone().multiplyScalar(u).add(V.clone().multiplyScalar(v));
+  let p = null;
+  if (mesh) {
+    const start = base.clone().add(D.clone().multiplyScalar(modelCenter.dot(D) - modelSize * 4));
+    const h = new THREE.Raycaster(start, D).intersectObject(mesh, false)[0];
+    if (h) p = h.point;
+  }
+  if (!p) p = base.add(D.clone().multiplyScalar(modelCenter.dot(D)));
+  const q = p.clone().project(camera), r = canvas.getBoundingClientRect();
+  return [r.left + (q.x + 1) / 2 * r.width, r.top + (1 - q.y) / 2 * r.height];
+}
+function handleAt(d, ev) {   // which handle of the selected design is under the mouse (screen-space, 14 px)
+  const near = (uv) => { const s = screenOfView(d.view, uv[0], uv[1]); return s && Math.hypot(s[0] - ev.clientX, s[1] - ev.clientY) <= 14; };
+  if (near(rotKnob(d))) return 'rotate';
+  if (framePts(d).some(near)) return 'scale';
+  return null;
+}
+let camDirty = false;
+controls.addEventListener('change', () => {
+  if (!selIds.size || camDirty) return;
+  camDirty = true;
+  requestAnimationFrame(() => { camDirty = false; for (const d of selectedAll()) markView(d.view); });
+});
 function drawHandles(ctx, d, P, res, withHandles) {
   const lw = Math.max(1.5, 0.25 / res);
   ctx.save();
@@ -424,7 +490,7 @@ function drawHandles(ctx, d, P, res, withHandles) {
   ctx.beginPath(); framePts(d).forEach(([u, v], j) => { const [x, y] = P(u, v); j ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
   ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
   if (withHandles && tool === 'select') {
-    const hs = handleSize(d) / res;
+    const hs = handleSize() / res;
     ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#000000';
     for (const [u, v] of framePts(d)) { const [x, y] = P(u, v); ctx.fillRect(x - hs / 2, y - hs / 2, hs, hs); ctx.strokeRect(x - hs / 2, y - hs / 2, hs, hs); }
     const [, h] = frameSize(d);
@@ -492,17 +558,12 @@ canvas.addEventListener('pointerdown', (ev) => {
   setRay(ev);
   const add = ev.shiftKey || ev.ctrlKey || ev.metaKey;
   const prim = selected();
+  if (rimEdit) { rimClick(ev); return stopEv(ev); }
   if (prim && !prim.hidden && !add) {
     const uv = uvOnPlane(prim.view);
-    if (uv) {
-      const hs = handleSize(prim) * 1.3;
-      const near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) <= hs;
-      let mode = null;
-      if (selIds.size === 1 && near(uv, rotKnob(prim))) mode = 'rotate';
-      else if (selIds.size === 1 && framePts(prim).some(p => near(uv, p))) mode = 'scale';
-      else if (selectedAll().some(d => d.view === prim.view && insideFrame(d, uv[0], uv[1]))) mode = 'move';
-      if (mode) return startDrag(ev, prim, mode, uv);
-    }
+    let mode = selIds.size === 1 ? handleAt(prim, ev) : null;   // handles win over move
+    if (!mode && uv && selectedAll().some(d => d.view === prim.view && insideFrame(d, uv[0], uv[1]))) mode = 'move';
+    if (mode && uv) return startDrag(ev, prim, mode, uv);
   }
   const hit = hitMesh();
   if (hit) {
@@ -553,14 +614,14 @@ canvas.addEventListener('pointerup', (ev) => {
   if (!drag) return; drag = null; controls.enabled = true; changed();
 });
 function hoverCursor(ev) {
+  if (rimEdit) return 'pointer';
   if (tool !== 'select') return tool === 'eyedrop' || tool === 'bucket' ? 'cell' : 'crosshair';
   const sd = selected(); if (!sd || sd.hidden || !hasModel || xrayOn) return '';
+  const h = selIds.size === 1 ? handleAt(sd, ev) : null;
+  if (h === 'rotate') return 'grab';
+  if (h === 'scale') return 'nwse-resize';
   setRay(ev);
   const uv = uvOnPlane(sd.view); if (!uv) return '';
-  const hs = handleSize(sd) * 1.3;
-  const near = (p) => Math.hypot(uv[0] - p[0], uv[1] - p[1]) <= hs;
-  if (selIds.size === 1 && near(rotKnob(sd))) return 'grab';
-  if (selIds.size === 1 && framePts(sd).some(near)) return 'nwse-resize';
   return insideFrame(sd, uv[0], uv[1]) ? 'move' : '';
 }
 
@@ -753,14 +814,16 @@ async function runImport(a, drop) {
   let colorMode = isImg ? (det.count > 1 ? 'match' : 'one') : (fc.length > 1 ? 'match' : (isMesh && !fc.length ? 'one' : 'match'));
   let finish = settings.default_finish || 'inlay';
   let depth = finish === 'raised' && isMesh ? clampDepth(a.thickness_mm) : (finish.startsWith('engrave') ? 0.8 : settings.default_depth);
-  let relief = true, traced = null;
+  let relief = true, traced = null, colors = {};
   if (settings.ask_finish || isImg || isColored(a)) {
     const r = await importDialog(a, params, finish, depth, colorMode);
     if (!r) return;
-    ({ finish, depth, relief, colorMode, traced } = r);
+    ({ finish, depth, relief, colorMode, traced, colors } = r);
+  } else if (fc.length) {   // not asked: still keep different colors apart
+    colorMode = 'keep'; colors = matchColors(fc);
   }
   if (traced) a = { ...a, kind: 'svg', asset: traced, name: a.name.replace(/\.[^.]+$/, '') + ' (traced)' };
-  await placeDecal(a, params, finish, depth, relief, drop, colorMode);
+  await placeDecal(a, params, finish, depth, relief, drop, colorMode, colors);
 }
 const clampDepth = (t) => Math.max(0.4, Math.min(3, Math.round((t || 1) * 10) / 10));
 function importDialog(a, params, finish, depth, colorMode) {
@@ -776,8 +839,7 @@ function importDialog(a, params, finish, depth, colorMode) {
     $('impMeshInfo').textContent = isMesh ? `3D design, ${a.thickness_mm} mm thick. Flatten it to its outline (flat color or engraved), or raise it out of the shell.` : '';
     $('impSvgCap').textContent = isImg ? 'Traced to SVG (what gets printed)' : (isMesh ? 'Outline (top view)' : 'Design');
     $('impRemember').checked = !settings.ask_finish;
-    const hasColorChoice = isImg || fc.length > 0;
-    $('impColors').hidden = !hasColorChoice && !isMesh;
+    $('impColors').hidden = false;
     $('impDetected').innerHTML = fc.length ? `— found ${fc.length} color${fc.length > 1 ? 's' : ''}: ${fc.slice(0, 8).map(swatch).join('')}` : (isMesh ? '— no colors in this file' : '');
     [...$('impColorMode').children].forEach(b => b.hidden = isMesh && !fc.length && b.dataset.cm !== 'one');
     slotOptions($('impOneColor'), params.color);
@@ -787,22 +849,57 @@ function importDialog(a, params, finish, depth, colorMode) {
       $('tRemoveBg').checked = params.remove_bg; $('tInvert').checked = params.invert;
       $('tThreshold').value = params.threshold; $('tSmooth').value = params.smooth;
     }
-    let pTimer = null;
+    let srcSvg = '', srcColors = [], mapping = {}, pTimer = null;
+    const userPicked = {};   // colors the user mapped by hand (kept across re-traces)
+    const showPreview = () => {
+      $('impSvg').innerHTML = colorMode === 'match' ? recolorSvg(srcSvg, mapping) : srcSvg;
+      renderMap();
+    };
+    const renderMap = () => {
+      const box = $('impMap'); box.innerHTML = '';
+      box.hidden = colorMode !== 'match' || !srcColors.length;
+      if (box.hidden) return;
+      for (const c of srcColors) {
+        const row = document.createElement('div'); row.className = 'maprow';
+        const sel = document.createElement('select');
+        slotOptions(sel, mapping[c]);
+        if (slots.length < MAX_SLOTS) { const o = document.createElement('option'); o.value = 'new'; o.textContent = `+ Add as a new filament (${colorName(c)})`; sel.appendChild(o); }
+        const far = labDist(c, mapping[c]) > 35;
+        row.innerHTML = `${swatch(c)}<span class="arrow">→</span>`;
+        row.appendChild(sel);
+        if (far) row.insertAdjacentHTML('beforeend', '<span class="near" title="No close filament loaded - pick another or add this color as a new filament">not close</span>');
+        sel.onchange = () => guarded(async () => {
+          if (sel.value === 'new') {
+            const r = await api('/api/slots', { colors: [...slots.map(s => s[1]), c], names: [...slots.map(s => s[0]), colorName(c)] });
+            slots = r.slots; renderSlots(); shapes = {};
+            mapping[c] = c.toUpperCase(); userPicked[c] = mapping[c];
+            status(`Added ${colorName(c)} as filament slot ${slots.length} (${slotLabel(slots.length - 1)}) — load that color in your printer.`);
+          } else { mapping[c] = sel.value; userPicked[c] = sel.value; }
+          showPreview();
+        });
+        box.appendChild(row);
+      }
+    };
     const refresh = () => {
       clearTimeout(pTimer);
       pTimer = setTimeout(async () => {
         params.color = $('impOneColor').value;
         try {
+          let r;
           if (isImg) {
             params.remove_bg = $('tRemoveBg').checked; params.invert = $('tInvert').checked;
             params.threshold = +$('tThreshold').value; params.smooth = +$('tSmooth').value;
             const n = colorMode === 'one' ? 1 : +$('tColors').value;
-            const r = await api('/api/trace', { asset: a.asset, params: { ...params, colors: n, mode: colorMode } });
-            $('impSvg').innerHTML = r.svg;
+            r = await api('/api/trace', { asset: a.asset, params: { ...params, colors: n, mode: colorMode === 'one' ? 'match' : 'keep' } });
           } else {
-            const r = await api('/api/preview_svg', { kind: a.kind, asset: a.asset, mode: colorMode, params });
-            $('impSvg').innerHTML = r.svg;
+            r = await api('/api/preview_svg', { kind: a.kind, asset: a.asset, mode: colorMode === 'one' ? 'one' : 'keep', params });
           }
+          srcSvg = r.svg;
+          srcColors = colorMode === 'one' ? [] : [...new Set(r.colors.map(c => c.toUpperCase()))];
+          const auto = matchColors(srcColors.filter(c => !(c in userPicked)));
+          mapping = {};
+          for (const c of srcColors) mapping[c] = userPicked[c] || auto[c];
+          showPreview();
         } catch (e) { $('impSvg').innerHTML = `<div class="warn">${esc(e.message)}</div>`; }
       }, 160);
     };
@@ -812,7 +909,7 @@ function importDialog(a, params, finish, depth, colorMode) {
       $('impOneRow').hidden = m !== 'one';
       $('tColorsRow').hidden = !isImg || m === 'one';
       $('impCmHelp').textContent = { one: 'Everything prints in the color you pick.',
-        match: 'Each color becomes the closest filament you have loaded.',
+        match: 'Each color gets its own filament (closest match, different colors kept apart). Change any of them above.',
         keep: 'Keeps the file\'s own colors. Colors that aren\'t loaded filaments show a pink outline — paint them with the bucket before exporting.' }[m];
       refresh();
     };
@@ -835,14 +932,15 @@ function importDialog(a, params, finish, depth, colorMode) {
     setFinish(finish);
     const finishUp = async (ok) => {
       if (!ok) { dlg.oncancel = null; dlg.close(); return resolve(null); }
-      const res = { finish, depth: Math.max(0.2, Math.min(3, +$('impDepth').value || 0.6)), relief: $('impRelief').checked, colorMode, traced: null };
+      const res = { finish, depth: Math.max(0.2, Math.min(3, +$('impDepth').value || 0.6)), relief: $('impRelief').checked,
+        colorMode: colorMode === 'one' ? 'one' : 'keep', colors: colorMode === 'match' ? { ...mapping } : {}, traced: null };
       params.color = $('impOneColor').value;
       if (isImg) {
         try {
           const n = colorMode === 'one' ? 1 : +$('tColors').value;
-          const r = await api('/api/trace', { asset: a.asset, params: { ...params, colors: n, mode: colorMode }, save: true });
+          const r = await api('/api/trace', { asset: a.asset, params: { ...params, colors: n, mode: colorMode === 'one' ? 'match' : 'keep' }, save: true });
           res.traced = r.asset;
-          res.colorMode = colorMode === 'keep' ? 'keep' : 'match';
+          if (colorMode === 'one') res.colorMode = 'match';
         } catch (e) { status(e.message, true); return; }
       }
       if ($('impRemember').checked || !settings.ask_finish) {
@@ -856,14 +954,19 @@ function importDialog(a, params, finish, depth, colorMode) {
     $('impSaveSvg').onclick = () => guarded(async () => {
       const path = await pickSavePath('svg', stem(a.name) + '.svg'); if (!path) return;
       const n = colorMode === 'one' ? 1 : +$('tColors').value;
-      const r = await api('/api/trace', { asset: a.asset, params: { ...params, colors: n, mode: colorMode }, save: true });
-      const s = await api('/api/save_svg', { asset: r.asset, path });
-      settings.last_svg = s.saved; saveSettings(); status('Saved ' + s.saved);
+      const r = await api('/api/trace', { asset: a.asset, params: { ...params, colors: n, mode: colorMode === 'one' ? 'match' : 'keep' }, save: true });
+      let assetId = r.asset;
+      if (colorMode === 'match') {   // save the SVG in the matched filament colors
+        const blob = new Blob([recolorSvg(r.svg, mapping)], { type: 'image/svg+xml' });
+        assetId = (await api('/api/asset?name=' + encodeURIComponent(stem(a.name) + '.svg'), await blob.arrayBuffer(), true)).asset;
+      }
+      const s2 = await api('/api/save_svg', { asset: assetId, path });
+      settings.last_svg = s2.saved; saveSettings(); status('Saved ' + s2.saved);
     });
     if (!dlg.open) dlg.showModal();
   });
 }
-async function placeDecal(a, params, finish, depth, relief, drop, colorMode) {
+async function placeDecal(a, params, finish, depth, relief, drop, colorMode, colors) {
   let view = 'top', u = null, v = null;
   if (drop) { view = drop.view; await ensureView(view); [u, v] = uvOfPoint(view, drop.point); }
   const info = await ensureView(view);
@@ -874,6 +977,8 @@ async function placeDecal(a, params, finish, depth, relief, drop, colorMode) {
     width: Math.round(Math.min(40, span * 0.35)), rot: 0, mirror: false, style, depth,
     fill: finish === 'engrave_fill', floor: Math.max(0.4, settings.default_depth), relief,
     params: a.kind === 'svg' || a.kind === 'mesh' ? { color: params.color } : params, color_mode: colorMode || 'match' });
+  d.colors = { ...(colors || {}) };
+  d.width0 = d.width;
   await ensureShapes(d);
   project.decals.push(d);
   select(d.id); changed();
@@ -889,6 +994,7 @@ async function addText() {
       u: (info.bounds[0] + info.bounds[2]) / 2, v: (info.bounds[1] + info.bounds[3]) / 2,
       width: 30, rot: 0, mirror: false, style, depth: style === 'engrave' ? 0.8 : settings.default_depth,
       fill: settings.default_finish === 'engrave_fill', floor: 0.6, params: { text: 'TEXT', color: accentColor(), font: 'arialbd.ttf' } });
+    d.width0 = d.width;
     await ensureShapes(d);
     project.decals.push(d); select(d.id); changed();
     $('pText').focus(); $('pText').select();
@@ -983,10 +1089,17 @@ function renderProps() {
     ? `⚠ ${ov.toFixed(1)} mm² of this design is over a hole${settings.rim_mode === 'around' ? ' or raised rim' : ''} (or the ${settings.clearance} mm gap).`
     : `✂ ${ov.toFixed(1)} mm² over holes${settings.rim_mode === 'around' ? '/rims' : ''} is left blank; the design continues around them.`) : '';
 }
-function renderPropsValues() {
+function renderPropsValues(skip) {
   const d = selected(); if (!d) return;
-  if (document.activeElement !== $('pWidth')) $('pWidth').value = d.width.toFixed(1);
-  if (document.activeElement !== $('pRot')) $('pRot').value = Math.round(d.rot);
+  if (!d.width0 && d.kind !== 'paint') d.width0 = d.width;
+  const k = unitK(), dec = settings.unit === 'in' ? 3 : 1;
+  const [w, h] = frameSize(d);
+  const setv = (id, v) => { if (skip !== id && document.activeElement !== $(id)) $(id).value = v; };
+  setv('pW', (w / k).toFixed(dec)); setv('pH', (h / k).toFixed(dec));
+  setv('pScale', Math.round(d.width / naturalW(d) * 100));
+  setv('pRot', Math.round(d.rot * 10) / 10);
+  $('pUnit').value = settings.unit || 'mm';
+  $('pW').step = $('pH').step = settings.unit === 'in' ? '0.01' : '0.1';
 }
 function renderColors() {
   const box = $('pColors'); box.innerHTML = '';
@@ -1038,8 +1151,14 @@ function interiorPoint(poly) {   // a point inside a polygon (not in a hole)
 }
 function forSel(fn) { for (const d of selectedAll()) { fn(d); markView(d.view); } changed(); }
 function bindNum(id, fn, all) { $(id).addEventListener('input', () => { const v = parseFloat($(id).value); if (!isFinite(v)) return; if (all) forSel(d => fn(d, v)); else { const d = selected(); if (!d) return; fn(d, v); markView(d.view); changed(); } }); }
-bindNum('pWidth', (d, v) => { d.width = Math.max(2, Math.min(400, v)); });
+const unitK = () => (settings.unit === 'in' ? 25.4 : 1);
+const naturalW = (d) => (d.kind === 'paint' ? (d.base_w || d.width) : (d.width0 || d.width));
+bindNum('pW', (d, v) => { d.width = Math.max(0.5, Math.min(1000, v * unitK())); renderPropsValues('pW'); });
+bindNum('pH', (d, v) => { const [w, h] = frameSize(d); d.width = Math.max(0.5, Math.min(1000, v * unitK() * w / Math.max(1e-6, h))); renderPropsValues('pH'); });
+bindNum('pScale', (d, v) => { d.width = Math.max(0.5, Math.min(1000, naturalW(d) * v / 100)); renderPropsValues('pScale'); });
 bindNum('pRot', (d, v) => { d.rot = v; });
+$('pUnit').onchange = () => { settings.unit = $('pUnit').value; saveSettings(); renderPropsValues(); };
+document.querySelectorAll('.rotbtns [data-r]').forEach(b => b.onclick = () => forSel(d => { d.rot = ((d.rot + +b.dataset.r) % 360 + 540) % 360 - 180; renderPropsValues(); }));
 bindNum('pDepth', (d, v) => { d.depth = Math.max(0.2, Math.min(3, v)); }, true);
 bindNum('pFloor', (d, v) => { d.floor = Math.max(0.2, Math.min(2, v)); }, true);
 $('pDepth').addEventListener('change', renderProps); $('pFloor').addEventListener('change', renderProps);
@@ -1069,6 +1188,7 @@ $('dupBtn').onclick = duplicateSel;
 $('splitBtn').onclick = () => { const d = selected(); if (!d) return; guarded(async () => {
   const r = await api('/api/split', { decal: d });
   const parts = r.decals.map(normalizeDecal);
+  parts.forEach(p => { p.width0 = p.width; });
   for (const p of parts) await ensureShapes(p);
   const i = project.decals.indexOf(d);
   project.decals.splice(i, 1, ...parts);
@@ -1102,7 +1222,8 @@ window.addEventListener('keydown', (e) => {
   if (!ctrl) {
     const t = { v: 'select', p: 'pencil', b: 'brush', g: 'bucket', e: 'eraser', i: 'eyedrop' }[e.key.toLowerCase()];
     if (t && hasModel) { setTool(t); return; }
-    if (e.key === 'x' || e.key === 'X') { toggleXray(); return; }
+    if (e.key === 'x' || e.key === 'X') { setViewMode(viewMode === 'xray' ? 'design' : 'xray'); return; }
+    if (e.key === '3') { setViewMode(viewMode === 'real' ? 'design' : 'real'); return; }
   }
   const all = selectedAll(); if (!all.length) return;
   const step = e.shiftKey ? 5 : 0.5;
@@ -1123,14 +1244,15 @@ window.addEventListener('keydown', (e) => {
   if (hit) { e.preventDefault(); all.forEach(d => markView(d.view)); renderPropsValues(); changed(); }
 });
 
-// ------------------------------------------------------------------ x-ray
-let xrayOn = false, xrayTimer = null, xraySeq = 0;
-function toggleXray() {
+// ------------------------------------------------------------------ views: design / real 3D / x-ray
+let viewMode = 'design', xrayOn = false, xrayTimer = null, xraySeq = 0;
+function setViewMode(m) {
   if (!hasModel) return;
-  xrayOn = !xrayOn;
-  $('xrayBtn').classList.toggle('on', xrayOn);
+  viewMode = m; xrayOn = m !== 'design';
+  [...$('viewMode').children].forEach(b => b.classList.toggle('on', b.dataset.vm === m));
   if (xrayOn) refreshXray(); else clearXray();
 }
+const toggleXray = () => setViewMode(viewMode === 'xray' ? 'design' : 'xray');
 function clearXray() {
   xrayGroup.children.slice().forEach(o => { o.geometry.dispose(); o.material.dispose(); xrayGroup.remove(o); });
   if (mesh) mesh.visible = true;
@@ -1139,7 +1261,7 @@ function clearXray() {
 async function refreshXray() {
   const seq = ++xraySeq;
   await guarded(async () => {
-    status('X-ray: building the real printed parts…');
+    status(viewMode === 'real' ? 'Real 3D: building the printed shape…' : 'X-ray: building the real printed parts…');
     const buf = await api('/api/xray', { project, settings });
     if (seq !== xraySeq || !xrayOn) return;
     const dv = new DataView(buf);
@@ -1147,30 +1269,65 @@ async function refreshXray() {
     const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hl)));
     let off = 4 + hl;
     clearXray();
-    const legend = [];
+    const legend = [], real = viewMode === 'real';
     for (const p of head.parts) {
       const pos = new Float32Array(buf.slice(off, off + p.nv * 12)); off += p.nv * 12;
       const idx = new Uint32Array(buf.slice(off, off + p.nf * 12)); off += p.nf * 12;
-      const g = new THREE.BufferGeometry();
+      let g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
       g.setIndex(new THREE.BufferAttribute(idx, 1));
+      if (real) g = g.toNonIndexed();   // crisp edges so recesses and raised parts read clearly
       g.computeVertexNormals();
       const isShell = p.kind === 'base';
-      const mat = isShell
-        ? new THREE.MeshLambertMaterial({ color: new THREE.Color(p.color), transparent: true, opacity: 0.16, depthWrite: false, side: THREE.DoubleSide })
-        : new THREE.MeshLambertMaterial({ color: new THREE.Color(p.color), emissive: new THREE.Color(p.color).multiplyScalar(0.25), side: THREE.DoubleSide });
+      let mat;
+      const col = rawColor(p.color);
+      if (real) mat = new THREE.MeshStandardMaterial({ color: col, roughness: 0.7, metalness: 0.0, side: THREE.DoubleSide });
+      else mat = isShell
+        ? new THREE.MeshLambertMaterial({ color: col, transparent: true, opacity: 0.16, depthWrite: false, side: THREE.DoubleSide })
+        : new THREE.MeshLambertMaterial({ color: col, emissive: col.clone().multiplyScalar(0.25), side: THREE.DoubleSide });
       const m = new THREE.Mesh(g, mat);
-      m.renderOrder = isShell ? 2 : 1;
+      m.renderOrder = isShell && !real ? 2 : 1;
       xrayGroup.add(m);
-      legend.push(`<div>${swatch(p.color)}${esc(p.name)}${isShell ? ' (see-through)' : ''}</div>`);
+      legend.push(`<div>${swatch(p.color)}${esc(p.name)}${isShell && !real ? ' (see-through)' : ''}</div>`);
     }
     if (mesh) mesh.visible = false;
-    $('xrayLegend').innerHTML = '<b>X-ray</b> — real printed parts<br>' + legend.join('') + (head.notes.length ? `<div class="warn">${head.notes.map(esc).join('\n')}</div>` : '');
+    $('xrayLegend').innerHTML = `<b>${real ? 'Real 3D' : 'X-ray'}</b> — the actual printed parts<br>` + legend.join('') + (head.notes.length ? `<div class="warn">${head.notes.map(esc).join('\n')}</div>` : '');
     $('xrayLegend').hidden = false;
-    status('X-ray ready. Rotate the view to see how deep each color goes. Press X to go back.');
-  }, 'X-ray');
+    status(real ? 'Real 3D: engraved designs are sunk in, raised ones stand out. Click Design to edit.' : 'X-ray ready. Rotate the view to see how deep each color goes. Click Design to edit.');
+  }, 'Preview');
 }
-$('xrayBtn').onclick = toggleXray;
+[...$('viewMode').children].forEach(b => b.onclick = () => setViewMode(b.dataset.vm));
+const realLight = new THREE.HemisphereLight(0xffffff, 0x404050, 0.6);
+scene.add(realLight);
+
+// ------------------------------------------------------------------ rim editing (click holes)
+let rimEdit = false;
+function rimClick(ev) {
+  setRay(ev);
+  for (const view of Object.keys(viewInfo)) {
+    const info = viewInfo[view]; if (!info.hole_rims) continue;
+    const uv = uvOnPlane(view); if (!uv) continue;
+    const hit = info.hole_rims.find(h => ringContains(h.o, uv[0], uv[1]));
+    if (!hit) continue;
+    project.rim_overrides = (project.rim_overrides || []).filter(o => !(o.view === view && ringContains(hit.o, o.u, o.v)));
+    project.rim_overrides.push({ view, u: uv[0], v: uv[1], on: !hit.rim });
+    status(hit.rim ? 'Rim turned off for that hole.' : 'Rim turned on for that hole.');
+    refreshRims();
+    return;
+  }
+  status('Click inside a hole to switch its rim on or off.');
+}
+async function refreshRims() {
+  await guarded(async () => { for (const v of Object.keys(viewInfo)) await ensureView(v, true); });
+  markAll(); changed();
+}
+$('rimEditBtn').onclick = () => {
+  rimEdit = !rimEdit;
+  $('rimEditBtn').classList.toggle('on', rimEdit);
+  $('rimEditInfo').textContent = rimEdit ? 'Click a hole on the model. Click again to undo. Detected rims show dotted.' : '';
+  if (rimEdit) setTool('select');
+  for (const v of Object.keys(viewTex)) viewTex[v].dirty = true;
+};
 
 // ------------------------------------------------------------------ global settings
 function renderSlots() {
@@ -1318,6 +1475,7 @@ $('showFolder').onclick = () => lastExport && api('/api/open_folder', { path: la
   project = { ...project, ...(st.project || {}) };
   project.decals.forEach(normalizeDecal);
   renderSlots(); renderSettings(); renderLibrary(); updateBase(); showLastExport(); setTool('select');
+  [...$('viewMode').children].forEach(b => b.classList.toggle('on', b.dataset.vm === 'design'));
   renderList(); renderProps();
   if (st.model) {
     $('modelPath').value = st.model;
@@ -1327,7 +1485,10 @@ $('showFolder').onclick = () => lastExport && api('/api/open_folder', { path: la
     try {
       const r = await api('/api/ai_apps');
       settings.ai_prompted = true; saveSettings();
-      if (r.apps.some(a => a.found && !a.installed && !a.error)) { await showAiApps(); $('aiDlg').showModal(); }
+      if (r.apps.some(a => a.found && !a.installed && !a.error)) {
+        if (document.querySelector('dialog[open]')) status('Found AI apps on this PC — click "AI apps" (top right) to connect Shell Studio\'s tools.');
+        else { await showAiApps(); $('aiDlg').showModal(); }
+      }
     } catch (e) { /* not important */ }
   }
 })();
@@ -1372,4 +1533,9 @@ window.__studio = {
     return [r.left + (p.x + 1) / 2 * r.width, r.top + (1 - p.y) / 2 * r.height];
   },
   localToUV(id, x, y) { const d = project.decals.find(q => q.id === id); return toUV(d, x, y); },
+  screen2(view, u, v) { return screenOfView(view, u, v); },
+  holes(view = 'top') {
+    const info = viewInfo[view]; if (!info || !info.hole_rims) return [];
+    return info.hole_rims.map(h => { const xs = h.o.map(p => p[0]), ys = h.o.map(p => p[1]); return [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2, h.rim]; });
+  },
 };

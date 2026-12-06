@@ -325,22 +325,30 @@ def holes_raw(view: str):
     return unary_union(hs) if hs else None
 
 
-def rims(view: str):
+def rims(view: str, st: dict | None = None):
     try:
-        return se.rim_zones(eng(), view)
+        ov = [o for o in ((st or {}).get("rim_overrides") or []) if o.get("view", "top") == view]
+        return se.rim_zones(eng(), view, overrides=ov)
     except Exception as e:
         log.warning("rim detection failed: %s", e)
         return None
 
 
-def rim_holes(view: str):
+def rim_holes(view: str, st: dict | None = None):
     """The holes that have a raised rim around them."""
     from shapely.ops import unary_union
-    h, r = holes_raw(view), rims(view)
+    h, r = holes_raw(view), rims(view, st)
     if h is None or r is None:
         return None
     hs = [p for p in (h.geoms if hasattr(h, "geoms") else [h]) if p.buffer(1.5).intersects(r)]
     return unary_union(hs) if hs else None
+
+
+def hole_rim_flags(view: str, st: dict):
+    """[{"o": outline, "rim": bool}] per hole - which holes currently have a rim."""
+    r = rims(view, st)
+    return [{"o": np.round(np.asarray(h.exterior.coords), 2).tolist(), "rim": bool(r is not None and h.buffer(1.5).intersects(r))}
+            for h in se.hole_list(eng(), view)]
 
 
 WALL_MM = 0.8  # thickness of the colored sleeve inside a rim's hole (2 perimeters with a 0.4 mm nozzle)
@@ -350,15 +358,16 @@ def exclusion(view: str, st: dict):
     """Area a design must stay out of: holes (+ their raised rims when going around them) + gap.
     'inside' mode: rim holes get no gap, so the color meets the colored inside wall."""
     from shapely.ops import unary_union
-    key = (view, float(st["clearance"]), st["rim_mode"])
+    ovkey = json.dumps(st.get("rim_overrides") or [], sort_keys=True)
+    key = (view, float(st["clearance"]), st["rim_mode"], ovkey)
     if key not in EXCL_CACHE:
         h = holes_raw(view)
         gap = max(0.0, float(st["clearance"]))
         if st["rim_mode"] == "around":
-            parts = [g for g in [h, rims(view)] if g is not None]
+            parts = [g for g in [h, rims(view, st)] if g is not None]
             EXCL_CACHE[key] = unary_union(parts).buffer(gap, join_style=1) if parts else None
         elif st["rim_mode"] == "inside" and h is not None:
-            rh = rim_holes(view)
+            rh = rim_holes(view, st)
             other = h.difference(rh.buffer(0.01)) if rh is not None else h
             parts = [g for g in [other.buffer(gap, join_style=1) if not other.is_empty else None, rh] if g is not None]
             EXCL_CACHE[key] = unary_union(parts) if parts else None
@@ -371,10 +380,14 @@ def wall_layers(layers, view: str, st: dict):
     """'inside' rim mode: where a design reaches a rimmed hole, color a sleeve down the hole's inside wall."""
     if st["hole_mode"] != "cut" or st["rim_mode"] != "inside":
         return []
-    rh = rim_holes(view)
+    rh = rim_holes(view, st)
     if rh is None:
         return []
     ring = rh.buffer(WALL_MM, join_style=1).difference(rh)
+    steep = se.steep_wall_zone(eng(), view, rh)   # sloped walls into the hole get colored too
+    if steep is not None:
+        from shapely.ops import unary_union
+        ring = unary_union([ring, steep.intersection(rh.buffer(4.0))]).difference(rh)
     out = []
     for c, g in layers:
         w = g.buffer(0.05).intersection(ring)
@@ -551,12 +564,18 @@ def api_view_info(q, _b):
         for k in ("clearance", "rim_mode"):
             if k in q:
                 st[k] = float(q[k][0]) if k == "clearance" else q[k][0]
+        if "ov" in q:
+            try:
+                st["rim_overrides"] = json.loads(q["ov"][0])
+            except Exception:
+                pass
         D, U, V = m.frame(view)
         pts = m.all_verts()
         pu, pv = pts @ U, pts @ V
         return {"view": view, "D": D.tolist(), "U": U.tolist(), "V": V.tolist(),
                 "bounds": [float(pu.min()) - 3, float(pv.min()) - 3, float(pu.max()) + 3, float(pv.max()) + 3],
-                "holes": geom_to_json(holes_raw(view), 0.1), "rims": geom_to_json(rims(view), 0.1),
+                "holes": geom_to_json(holes_raw(view), 0.1), "rims": geom_to_json(rims(view, st), 0.1),
+                "hole_rims": hole_rim_flags(view, st),
                 "exclusion": geom_to_json(exclusion(view, st), 0.1)}
 
 
@@ -763,8 +782,13 @@ def api_split(_q, b):
     return {"decals": out}
 
 
+def run_settings(b) -> dict:
+    """App settings + this shell's rim overrides."""
+    return {**settings(), **b.get("settings", {}), "rim_overrides": (b.get("project") or {}).get("rim_overrides", [])}
+
+
 def api_check(_q, b):
-    proj, st = b["project"], {**settings(), **b.get("settings", {})}
+    proj, st = b["project"], run_settings(b)
     out = {}
     with LOCK:
         eng().need_model()
@@ -798,7 +822,7 @@ def api_slots(_q, b):
 
 
 def api_export(_q, b):
-    proj, st = b["project"], {**settings(), **b.get("settings", {})}
+    proj, st = b["project"], run_settings(b)
     save_project(proj)
     with LOCK:
         m = eng()
@@ -811,7 +835,7 @@ def api_export(_q, b):
 
 def api_xray(_q, b):
     """Build the real printed parts and send them as meshes (shell + each color) for the X-ray view."""
-    proj, st = b["project"], {**settings(), **b.get("settings", {})}
+    proj, st = b["project"], run_settings(b)
     with LOCK:
         m = eng()
         notes = prepare_designs(proj, st)
@@ -921,6 +945,8 @@ class H(BaseHTTPRequestHandler):
 def free_port(pref=8765):
     for port in [pref] + list(range(pref + 1, pref + 30)):
         with socket.socket() as s:
+            if os.name != "nt":  # ignore sockets lingering in TIME_WAIT (on Windows this flag would steal busy ports)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind(("127.0.0.1", port))
                 return port

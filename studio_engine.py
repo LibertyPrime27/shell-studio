@@ -39,75 +39,118 @@ def surface_maps(m, view: str, res: float = 0.25):
     rel = np.where(valid, h - base, 0.0)
     gy, gx = np.gradient(np.where(valid, h, np.nan), res)
     slope = np.nan_to_num(np.hypot(gx, gy), nan=0.0)
-    out = {"u0": u0, "v1": v1, "res": res, "valid": valid, "rel": rel, "slope": slope, "nx": nx, "ny": ny}
+    out = {"u0": u0, "v1": v1, "res": res, "valid": valid, "rel": rel, "slope": slope, "nx": nx, "ny": ny, "height": h}
     m.S["cache"][key] = out
     return out
 
 
-def rim_zones(m, view: str, rise: float = 0.4, reach: float = 8.0):
-    """Raised bezels around holes (e.g. the rings around thumbstick holes) as one shapely geometry
-    in view uv mm, or None. A rim = raised area (>= rise mm above its surroundings) touching a hole,
-    plus the sloped flank right next to it, no farther than `reach` mm from the hole."""
+def _poly_mask(g, shape, u0, v1, res):
     import cv2
+    H, W = shape
+    mask = np.zeros((H, W), np.uint8)
+    gs = list(g.geoms) if hasattr(g, "geoms") else [g]
+    for p in gs:
+        if p.is_empty or p.geom_type != "Polygon":
+            continue
+        cv2.fillPoly(mask, [np.array([((x - u0) / res, (v1 - y) / res) for x, y in p.exterior.coords], np.int32)], 1)
+        for r in p.interiors:
+            cv2.fillPoly(mask, [np.array([((x - u0) / res, (v1 - y) / res) for x, y in r.coords], np.int32)], 0)
+    return mask.astype(bool)
+
+
+def hole_list(m, view: str):
     from shapely.geometry import Polygon
+    sil = m.silhouette(view)
+    if sil is None or sil.is_empty:
+        return []
+    polys = list(sil.geoms) if hasattr(sil, "geoms") else [sil]
+    return [Polygon(r) for p in polys for r in p.interiors if Polygon(r).area > 3.0]
+
+
+def _rim_for_hole(m, mp, hole, rise: float, reach: float, force: bool = False, max_w: float = 5.0):
+    """Raised bezel around one hole, measured against the shell's own (curved) surface just outside it."""
+    import cv2
+    res, u0, v1 = mp["res"], mp["u0"], mp["v1"]
+    shape = mp["valid"].shape
+    hgt = mp["height"]
+    r_eq = float(np.sqrt(hole.area / np.pi))
+    out_in, out_w = reach + 1.0, max(4.0, r_eq * 0.6)
+    ann = _poly_mask(hole.buffer(out_in + out_w).difference(hole.buffer(out_in)), shape, u0, v1, res) & mp["valid"]
+    if ann.sum() < 30:
+        return None
+    jj, ii = np.nonzero(ann)
+    uu, vv = u0 + (ii + 0.5) * res, v1 - (jj + 0.5) * res
+    cx, cy = hole.centroid.x, hole.centroid.y
+    du, dv = uu - cx, vv - cy
+    A = np.stack([du * du, dv * dv, du * dv, du, dv, np.ones_like(du)], 1)   # quadratic surface just outside the rim
+    z = hgt[jj, ii]
+    coef, *_ = np.linalg.lstsq(A, z, rcond=None)
+    keepfit = np.abs(A @ coef - z) < 3 * np.median(np.abs(A @ coef - z)) + 0.05   # one robust refit
+    coef, *_ = np.linalg.lstsq(A[keepfit], z[keepfit], rcond=None)
+    near = _poly_mask(hole.buffer(reach), shape, u0, v1, res) & mp["valid"]
+    jn, inn = np.nonzero(near)
+    du, dv = u0 + (inn + 0.5) * res - cx, v1 - (jn + 0.5) * res - cy
+    rel = np.zeros(shape)
+    rel[jn, inn] = hgt[jn, inn] - np.stack([du * du, dv * dv, du * dv, du, dv, np.ones_like(du)], 1) @ coef
+    ring = _poly_mask(hole.buffer(2.0).difference(hole.buffer(0.25)), shape, u0, v1, res) & mp["valid"]
+    if ring.sum() == 0:
+        return None
+    raised = near & (rel > rise)
+    cover = (raised & ring).sum() / ring.sum()
+    med = float(np.median(rel[ring]))
+    if not force and (cover < 0.55 or med < max(0.5, 1.4 * rise)):
+        return None
+    n, lab = cv2.connectedComponents(raised.astype(np.uint8), connectivity=8)
+    keep = np.zeros(shape, bool)
+    for k in range(1, n):
+        comp = lab == k
+        if (comp & ring).any():
+            keep |= comp
+    if force and keep.sum() < ring.sum():   # forced on but nothing clearly raised: use a 2.5 mm band
+        keep |= _poly_mask(hole.buffer(2.5).difference(hole), shape, u0, v1, res) & mp["valid"]
+    grow = cv2.dilate(keep.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(2.5 / res) | 1,) * 2)).astype(bool)
+    zone = keep | (grow & (mp["slope"] > 0.6) & near)
+    g = m._uv_grid_mask_to_geom(zone, u0, v1, res)
+    if g is None:
+        return None
     from shapely.ops import unary_union
-    key = ("rims", view, rise, reach)
+    g = unary_union([g, hole.buffer(1.0).difference(hole)]).buffer(0.6).buffer(-0.6)
+    g = g.intersection(hole.buffer(max_w)).difference(hole)   # bezels are a few mm wide: trim bulges
+    return g if not g.is_empty else None
+
+
+def rim_zones(m, view: str, rise: float = 0.35, reach: float = 8.0, overrides=None):
+    """Raised bezels around holes (e.g. thumbstick rings) as one shapely geometry in view uv mm, or None.
+    overrides: [{"u","v","on"}] - a point inside a hole forces its rim on or off."""
+    from shapely.geometry import Point
+    from shapely.ops import unary_union
+    ov = tuple((round(o["u"], 2), round(o["v"], 2), bool(o["on"])) for o in (overrides or []))
+    key = ("rims2", view, rise, reach, ov)
     if key in m.S["cache"]:
         return m.S["cache"][key]
     mp = surface_maps(m, view)
-    res, u0, v1 = mp["res"], mp["u0"], mp["v1"]
-    sil = m.silhouette(view)
-    if sil is None or sil.is_empty:
-        return None
-    polys = list(sil.geoms) if hasattr(sil, "geoms") else [sil]
-    holes = [Polygon(r) for p in polys for r in p.interiors]
-    if not holes:
-        m.S["cache"][key] = None
-        return None
-    H, W = mp["valid"].shape
-
-    def rasterize_poly(g):
-        mask = np.zeros((H, W), np.uint8)
-        gs = list(g.geoms) if hasattr(g, "geoms") else [g]
-        for p in gs:
-            if p.is_empty:
-                continue
-            ext = np.array([((x - u0) / res, (v1 - y) / res) for x, y in p.exterior.coords], np.int32)
-            cv2.fillPoly(mask, [ext], 1)
-            for r in p.interiors:
-                cv2.fillPoly(mask, [np.array([((x - u0) / res, (v1 - y) / res) for x, y in r.coords], np.int32)], 0)
-        return mask.astype(bool)
-
-    raised = (mp["rel"] > rise) & mp["valid"]
-    flank = (mp["slope"] > 0.55) & mp["valid"]
     out = []
-    for hole in holes:
-        near = rasterize_poly(hole.buffer(reach))
-        ring = rasterize_poly(hole.buffer(2.5).difference(hole.buffer(0.3)))
-        n, lab = cv2.connectedComponents((raised & near).astype(np.uint8), connectivity=8)
-        keep = np.zeros_like(raised)
-        for k in range(1, n):
-            comp = lab == k
-            if comp.sum() * res * res > 2.0:
-                keep |= comp
-        # a bezel wraps most of the way around its hole; partial bumps nearby are not rims
-        ring_rel = mp["rel"][ring & mp["valid"]]
-        if (not keep.any() or (keep & ring).sum() < 0.6 * max(1, ring.sum())
-                or ring_rel.size == 0 or np.median(ring_rel) < max(0.8, 2 * rise)):
+    for hole in hole_list(m, view):
+        force = None
+        for u, v, on in ov:
+            if hole.buffer(0.5).contains(Point(u, v)):
+                force = on
+        if force is False:
             continue
-        keep &= rasterize_poly(hole.buffer(reach * 0.75))
-        grow = cv2.dilate(keep.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(5 / res) | 1,) * 2)).astype(bool)
-        zone = keep | (grow & flank & near)
-        g = m._uv_grid_mask_to_geom(zone, u0, v1, res)
-        if g is None:
-            continue
-        # a rim reaches the hole edge: fill the sliver between them
-        g = unary_union([g, hole.buffer(1.0).difference(hole)]).buffer(0.6).buffer(-0.6)
-        g = g.difference(hole)
-        out.append(g)
+        g = _rim_for_hole(m, mp, hole, rise, reach, force=bool(force))
+        if g is not None:
+            out.append(g)
     res_g = unary_union(out) if out else None
     m.S["cache"][key] = res_g
     return res_g
+
+
+def steep_wall_zone(m, view: str, holes_geom, reach: float = 4.0, slope: float = 1.0):
+    """Sloped walls leading into holes (seen from the view): steep surface within `reach` mm of a hole."""
+    mp = surface_maps(m, view)
+    near = _poly_mask(holes_geom.buffer(reach), mp["valid"].shape, mp["u0"], mp["v1"], mp["res"])
+    g = m._uv_grid_mask_to_geom(near & mp["valid"] & (mp["slope"] > slope), mp["u0"], mp["v1"], mp["res"])
+    return g
 
 
 # ------------------------------------------------------------------ image -> SVG
