@@ -1,0 +1,237 @@
+"""Shell Studio extras on top of the shell-designer engine (sd_impl):
+raised-rim detection around holes, image -> SVG tracing, 3D design files (STL/OBJ/3MF logos)
+flattened to outlines or kept as a relief, and model orientation helpers."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import numpy as np
+
+
+# ------------------------------------------------------------------ raised rims around holes
+
+def surface_maps(m, view: str, res: float = 0.25):
+    """Height (toward the viewer) of the visible surface on a uv grid, its local relief
+    (height minus a 6 mm smoothed surface) and slope."""
+    import cv2
+    key = ("maps", view, res)
+    if key in m.S["cache"]:
+        return m.S["cache"][key]
+    D, U, V = m.frame(view)
+    pts = m.all_verts()
+    pu, pv = pts @ U, pts @ V
+    u0, v1 = pu.min() - 2, pv.max() + 2
+    nx = int((pu.max() - pu.min() + 4) / res) + 1
+    ny = int((pv.max() - pv.min() + 4) / res) + 1
+    verts = np.vstack([b.vertices for b in m.S["bodies"]])
+    faces, off = [], 0
+    for b in m.S["bodies"]:
+        faces.append(b.faces + off)
+        off += len(b.vertices)
+    depth, _ = m.rasterize(verts, np.vstack(faces), view, u0, v1, res, nx, ny)
+    valid = np.isfinite(depth)
+    h = np.where(valid, -depth, 0.0)
+    w = valid.astype(np.float64)
+    sig = 6.0 / res
+    base = cv2.GaussianBlur(h * w, (0, 0), sig) / np.maximum(cv2.GaussianBlur(w, (0, 0), sig), 1e-6)
+    rel = np.where(valid, h - base, 0.0)
+    gy, gx = np.gradient(np.where(valid, h, np.nan), res)
+    slope = np.nan_to_num(np.hypot(gx, gy), nan=0.0)
+    out = {"u0": u0, "v1": v1, "res": res, "valid": valid, "rel": rel, "slope": slope, "nx": nx, "ny": ny}
+    m.S["cache"][key] = out
+    return out
+
+
+def rim_zones(m, view: str, rise: float = 0.4, reach: float = 8.0):
+    """Raised bezels around holes (e.g. the rings around thumbstick holes) as one shapely geometry
+    in view uv mm, or None. A rim = raised area (>= rise mm above its surroundings) touching a hole,
+    plus the sloped flank right next to it, no farther than `reach` mm from the hole."""
+    import cv2
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    key = ("rims", view, rise, reach)
+    if key in m.S["cache"]:
+        return m.S["cache"][key]
+    mp = surface_maps(m, view)
+    res, u0, v1 = mp["res"], mp["u0"], mp["v1"]
+    sil = m.silhouette(view)
+    if sil is None or sil.is_empty:
+        return None
+    polys = list(sil.geoms) if hasattr(sil, "geoms") else [sil]
+    holes = [Polygon(r) for p in polys for r in p.interiors]
+    if not holes:
+        m.S["cache"][key] = None
+        return None
+    H, W = mp["valid"].shape
+
+    def rasterize_poly(g):
+        mask = np.zeros((H, W), np.uint8)
+        gs = list(g.geoms) if hasattr(g, "geoms") else [g]
+        for p in gs:
+            if p.is_empty:
+                continue
+            ext = np.array([((x - u0) / res, (v1 - y) / res) for x, y in p.exterior.coords], np.int32)
+            cv2.fillPoly(mask, [ext], 1)
+            for r in p.interiors:
+                cv2.fillPoly(mask, [np.array([((x - u0) / res, (v1 - y) / res) for x, y in r.coords], np.int32)], 0)
+        return mask.astype(bool)
+
+    raised = (mp["rel"] > rise) & mp["valid"]
+    flank = (mp["slope"] > 0.55) & mp["valid"]
+    out = []
+    for hole in holes:
+        near = rasterize_poly(hole.buffer(reach))
+        ring = rasterize_poly(hole.buffer(2.5).difference(hole.buffer(0.3)))
+        n, lab = cv2.connectedComponents((raised & near).astype(np.uint8), connectivity=8)
+        keep = np.zeros_like(raised)
+        for k in range(1, n):
+            comp = lab == k
+            if comp.sum() * res * res > 2.0:
+                keep |= comp
+        # a bezel wraps most of the way around its hole; partial bumps nearby are not rims
+        ring_rel = mp["rel"][ring & mp["valid"]]
+        if (not keep.any() or (keep & ring).sum() < 0.6 * max(1, ring.sum())
+                or ring_rel.size == 0 or np.median(ring_rel) < max(0.8, 2 * rise)):
+            continue
+        keep &= rasterize_poly(hole.buffer(reach * 0.75))
+        grow = cv2.dilate(keep.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(5 / res) | 1,) * 2)).astype(bool)
+        zone = keep | (grow & flank & near)
+        g = m._uv_grid_mask_to_geom(zone, u0, v1, res)
+        if g is None:
+            continue
+        # a rim reaches the hole edge: fill the sliver between them
+        g = unary_union([g, hole.buffer(1.0).difference(hole)]).buffer(0.6).buffer(-0.6)
+        g = g.difference(hole)
+        out.append(g)
+    res_g = unary_union(out) if out else None
+    m.S["cache"][key] = res_g
+    return res_g
+
+
+# ------------------------------------------------------------------ image -> SVG
+
+def geom_layers_to_svg(layers, frame_w: float, frame_h: float) -> str:
+    """[(color, shapely geom in mm centered on 0,0)] -> SVG text (mm units, y down)."""
+    parts = []
+    for color, g in layers:
+        gs = list(g.geoms) if hasattr(g, "geoms") else [g]
+        d = []
+        for p in gs:
+            if p.geom_type != "Polygon" or p.is_empty:
+                continue
+            for ring in [p.exterior, *p.interiors]:
+                c = np.asarray(ring.coords)
+                pts = " ".join(f"{x + frame_w / 2:.3f},{frame_h / 2 - y:.3f}" for x, y in c[:-1])
+                d.append(f"M{pts}Z")
+        if d:
+            parts.append(f'<path fill="{color}" fill-rule="evenodd" d="{" ".join(d)}"/>')
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{frame_w:.2f}mm" height="{frame_h:.2f}mm" '
+            f'viewBox="0 0 {frame_w:.3f} {frame_h:.3f}">\n' + "\n".join(parts) + "\n</svg>\n")
+
+
+def trace_image(m, path: str, colors: int = 1, remove_bg: bool = True, threshold: int = 128,
+                invert: bool = False, smooth: float = 0.3, width_mm: float = 100.0, color: str | None = None):
+    """Trace a bitmap into vector shapes in the loaded filament colors.
+    Returns (svg_text, layers, frame_w, frame_h)."""
+    from PIL import Image
+    with Image.open(path) as im:
+        w, h = im.size
+    layers = m.image_layers(str(path), width_mm, int(colors), None, bool(remove_bg), int(threshold), bool(invert))
+    if int(colors) == 1:
+        layers = [(m.slot_color(m.slot_index(color or "#FFFFFF")), g) for _, g in layers]
+    if smooth > 0:  # round off pixel stair-steps
+        r = smooth
+        layers = [(c, g.buffer(r, join_style=1).buffer(-r, join_style=1).simplify(smooth * 0.5)) for c, g in layers]
+    fh = width_mm * h / w
+    return geom_layers_to_svg(layers, width_mm, fh), layers, width_mm, fh
+
+
+# ------------------------------------------------------------------ 3D design files (logos as STL/OBJ/3MF)
+
+def load_design_mesh(path: str):
+    import trimesh
+    loaded = trimesh.load(str(path))
+    if isinstance(loaded, trimesh.Scene):
+        loaded = loaded.dump(concatenate=True)
+    if not isinstance(loaded, trimesh.Trimesh) or len(loaded.faces) == 0:
+        raise ValueError("No mesh found in that file.")
+    return loaded
+
+
+def design_from_mesh(m, path: str, width_mm: float = 100.0, res_px: int = 600):
+    """A 3D design (e.g. a logo with thickness) -> its outline seen from its thinnest side, plus a
+    normalized relief map (0..1) for raising it with its own shape.
+    Returns dict(layers, frame_w, frame_h, thickness_mm, relief(np.ndarray HxW, row 0 = top))."""
+    mesh = load_design_mesh(path)
+    ext = mesh.extents
+    axis = int(np.argmin(ext))  # look along the thinnest axis
+    a, b = [i for i in range(3) if i != axis]
+    pts = mesh.vertices
+    lo, hi = pts.min(0), pts.max(0)
+    span_a, span_b = hi[a] - lo[a], hi[b] - lo[b]
+    res = max(span_a, span_b) / res_px
+    nx, ny = int(span_a / res) + 3, int(span_b / res) + 3
+    # top view of the design: u = axis a, v = axis b, nearest surface = largest coordinate on the thin axis
+    verts2 = np.stack([pts[:, a], pts[:, b], pts[:, axis]], 1)
+    depth, _ = m.rasterize(verts2, mesh.faces, "top", lo[a] - res, hi[b] + res, res, nx, ny)
+    valid = np.isfinite(depth)
+    if not valid.any():
+        raise ValueError("Couldn't read the design's shape.")
+    top = np.where(valid, -depth, np.nan)
+    floor = lo[axis]
+    thick = float(np.nanmax(top) - floor)
+    relief = np.where(valid, (top - floor) / max(thick, 1e-6), 0.0)  # 1 = tallest point, flat logos = 1 everywhere
+    # outline: everything the design covers
+    k = width_mm / span_a
+    g = m.mask_to_polys(np.pad(valid, 4), res * k)
+    if g is None:
+        raise ValueError("The design's outline is too thin to print at this size.")
+    fw, fh = nx * res * k, ny * res * k
+    return {"layers": [("#FFFFFF", g)], "frame_w": fw, "frame_h": fh, "thickness_mm": thick,
+            "relief": relief.astype(np.float32), "aspect": fh / fw}
+
+
+# ------------------------------------------------------------------ model orientation
+
+def rotate_model(m, axis: str, degrees: float):
+    import trimesh
+    ax = {"x": [1, 0, 0], "y": [0, 1, 0], "z": [0, 0, 1]}[axis]
+    R = trimesh.transformations.rotation_matrix(np.radians(degrees), ax)
+    allv = m.all_verts()
+    c = (allv.min(0) + allv.max(0)) / 2
+    T = trimesh.transformations.translation_matrix(-c)
+    for b in m.S["bodies"]:
+        b.apply_transform(R @ T)
+    m.S["cache"] = {}
+    m.S["designs"] = []
+
+
+def best_face_view(m):
+    """The view that sees the most surface area facing it (usually the decorated face)."""
+    best, area = "top", -1.0
+    for v in ("top", "bottom", "front", "back", "left", "right"):
+        D, _, _ = m.frame(v)
+        a = 0.0
+        for b in m.S["bodies"]:
+            facing = -(b.face_normals @ D)
+            a += float((b.area_faces * np.clip(facing, 0, None)).sum())
+        if a > area:
+            best, area = v, a
+    return best
+
+
+def raisable_zone(m, view: str, max_slope: float = 1.0, edge: float = 0.8):
+    """Where a raised design can stand: on the shell (not past its edge or over holes) and where the
+    surface is not steeper than max_slope (rise/run, 1.0 = 45 deg) from this view."""
+    key = ("raisable", view, max_slope, edge)
+    if key in m.S["cache"]:
+        return m.S["cache"][key]
+    mp = surface_maps(m, view)
+    ok = mp["valid"] & (mp["slope"] <= max_slope)
+    g = m._uv_grid_mask_to_geom(ok, mp["u0"], mp["v1"], mp["res"])
+    if g is not None:
+        g = g.buffer(-edge).buffer(edge * 0.5)
+    m.S["cache"][key] = g
+    return g

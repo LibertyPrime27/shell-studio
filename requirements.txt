@@ -1,0 +1,10 @@
+numpy>=1.26
+trimesh>=4.4
+manifold3d>=3.0
+shapely>=2.0
+pillow>=10
+opencv-python-headless>=4.8
+networkx>=3
+lxml>=5
+svgelements>=1.9
+pywebview>=5; sys_platform == "win32"

@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shell Studio — designs on 3D-printed controller shells</title>
+<meta name="description" content="Drag SVGs, images and 3D logos onto controller shells and other parts, then export a multi-color 3MF with filament slots already assigned.">
+<link rel="icon" href="img/icon.svg">
+<style>
+  :root { --bg:#101217; --panel:#181b22; --line:#2a2f3a; --text:#e8eaf0; --muted:#9aa1b2; --a:#4c8dff; --b:#7b4cff; --y:#f0d020; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font: 16px/1.6 "Segoe UI", system-ui, -apple-system, sans-serif; }
+  a { color: var(--a); }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+  nav { display:flex; align-items:center; gap:12px; padding:18px 0; }
+  nav img { width:30px; height:30px; }
+  nav b { font-size:18px; }
+  nav .sp { flex:1; }
+  nav a.gh { color: var(--muted); text-decoration:none; }
+  .hero { padding: 48px 0 28px; display:grid; grid-template-columns: 1.05fr 1fr; gap: 40px; align-items:center; }
+  h1 { font-size: 46px; line-height:1.1; margin: 0 0 16px; letter-spacing:-.5px; }
+  h1 span { background: linear-gradient(90deg, var(--a), var(--b)); -webkit-background-clip:text; background-clip:text; color: transparent; }
+  .lead { color: var(--muted); font-size: 18px; margin: 0 0 26px; }
+  .btns { display:flex; gap:12px; flex-wrap:wrap; }
+  .btn { display:inline-block; padding: 12px 20px; border-radius: 10px; font-weight:600; text-decoration:none; border:1px solid var(--line); color: var(--text); }
+  .btn.primary { background: linear-gradient(90deg, var(--a), var(--b)); border:0; color:#fff; }
+  .small { color: var(--muted); font-size: 13px; margin-top: 10px; }
+  .shot { width:100%; border-radius: 14px; border:1px solid var(--line); box-shadow: 0 20px 60px #0008; display:block; }
+  section { padding: 36px 0; }
+  h2 { font-size: 28px; margin: 0 0 18px; }
+  .grid { display:grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .card { background: var(--panel); border:1px solid var(--line); border-radius: 12px; padding: 18px; }
+  .card h3 { margin: 0 0 6px; font-size: 17px; }
+  .card p { margin:0; color: var(--muted); font-size: 15px; }
+  .two { display:grid; grid-template-columns: 1fr 1fr; gap: 24px; align-items:center; }
+  ol li { margin: 6px 0; }
+  code { background: var(--panel); border:1px solid var(--line); padding: 1px 6px; border-radius: 6px; font-size: 14px; }
+  footer { color: var(--muted); font-size: 14px; padding: 30px 0 50px; border-top:1px solid var(--line); margin-top: 20px; }
+  @media (max-width: 860px) { .hero, .two { grid-template-columns: 1fr; } .grid { grid-template-columns: 1fr; } h1 { font-size: 36px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav><img src="img/icon.svg" alt=""><b>Shell Studio</b><span class="sp"></span>
+    <a class="gh" href="https://github.com/LibertyPrime27/shell-studio">GitHub</a></nav>
+
+  <div class="hero">
+    <div>
+      <h1>Custom designs on <span>3D-printed controller shells</span></h1>
+      <p class="lead">Drag SVGs, pictures or 3D logos onto a shell, see them wrap onto the curved surface,
+        choose flat color, engraved or raised — then export a multi-color 3MF with every part already on the right filament slot.</p>
+      <div class="btns">
+        <a class="btn primary" href="https://github.com/LibertyPrime27/shell-studio/releases/latest/download/ShellStudio-windows.zip">Download for Windows</a>
+        <a class="btn" href="https://github.com/LibertyPrime27/shell-studio/releases/latest/download/ShellStudio-portable.exe">Portable .exe</a>
+      </div>
+      <div class="small">Free &amp; open source (MIT). Windows 10/11. Runs fully offline.</div>
+    </div>
+    <img class="shot" src="img/editor.jpg" alt="Shell Studio editor with stripes, a star logo and engraved text on a demo shell">
+  </div>
+
+  <section>
+    <h2>What it does</h2>
+    <div class="grid">
+      <div class="card"><h3>Drag &amp; drop onto the model</h3><p>Designs land where you drop them and follow the shell's curves like a decal. Move, resize and rotate right on the 3D view.</p></div>
+      <div class="card"><h3>Flat, engraved or raised</h3><p>Flush color inlays that look printed, engravings (plain or with a colored floor), or raised designs — even 3D logos raised with their own shape.</p></div>
+      <div class="card"><h3>Smart around holes</h3><p>Let designs run across the whole shell and leave button and stick holes blank — and go around raised thumbstick rings, or color them too.</p></div>
+      <div class="card"><h3>Pictures → SVG</h3><p>PNG, JPG and WEBP images are traced into clean vector shapes in your filament colors, with a live preview. Save the SVG for later.</p></div>
+      <div class="card"><h3>Real color depth + X-ray</h3><p>Choose how many layers deep each color goes, then X-ray the shell to see the actual printed parts inside before you slice.</p></div>
+      <div class="card"><h3>Slots pre-assigned</h3><p>Exports a Bambu/Orca-style 3MF: open it in Anycubic Slicer Next, OrcaSlicer or Bambu Studio and every part is already on its AMS / ACE slot.</p></div>
+    </div>
+  </section>
+
+  <section class="two">
+    <img class="shot" src="img/xray.jpg" alt="X-ray view showing the printed color parts inside a see-through shell">
+    <div>
+      <h2>See inside before you print</h2>
+      <p>X-ray turns the shell see-through and shows the real geometry the slicer will get: inlays sunk into the surface, engraved floors, and raised logos sitting on top. Rotate around it to check how deep every color goes.</p>
+      <p>Made for controller faceplates and shells — but any STL, OBJ or 3MF part works: phone cases, panels, badges, covers.</p>
+    </div>
+  </section>
+
+  <section class="two">
+    <div>
+      <h2>How to use it</h2>
+      <ol>
+        <li>Import your shell (STL / OBJ / 3MF). Use <b>Auto face-up</b> if the decorated side isn't facing up.</li>
+        <li>Set your filament slots (e.g. 1 white, 2 yellow, 3 black, 4 blue) and the shell's color.</li>
+        <li>Drag designs onto the model and pick a finish for each.</li>
+        <li>Click <b>Export 3MF</b>, open it in your slicer and print.</li>
+      </ol>
+      <p class="small">Tip: for color inlays, a layer height of 0.12–0.2 mm with 0.6–1.0 mm color depth gives 3–8 solid color layers.</p>
+    </div>
+    <img class="shot" src="img/import.jpg" alt="Import dialog tracing a picture into an SVG">
+  </section>
+
+  <section>
+    <h2>Run from source</h2>
+    <p>Python 3.11–3.12: <code>pip install -r requirements.txt</code> then <code>python shell_studio.py</code> (or <code>uv run --script shell_studio.py</code>). Add <code>--browser</code> to use your web browser instead of the app window.</p>
+  </section>
+
+  <footer>Shell Studio is an independent project and isn't affiliated with any controller or printer maker. 3D preview by three.js (MIT). · <a href="https://github.com/LibertyPrime27/shell-studio">Source on GitHub</a></footer>
+</div>
+</body>
+</html>

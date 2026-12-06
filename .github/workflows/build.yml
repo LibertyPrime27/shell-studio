@@ -1,0 +1,86 @@
+name: Build Windows app
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Smoke test (engine + export, no window)
+        shell: python
+        run: |
+          import importlib.util, sys
+          sys.path.insert(0, ".")
+          spec = importlib.util.spec_from_file_location("sd_impl", "sd_impl.py")
+          m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+          import studio_engine as se
+          st = {}; m.init(st)
+          r = m.load_model("samples/demo_shell.stl")
+          assert r["bodies"][0]["solid_ok"], r
+          print("rims:", se.rim_zones(m, "top") is not None)
+          m.set_base_color("blue")
+          m._add_design("text", "T", "top", m.text_layers("TEST", 8, "yellow"), "engrave", 0.8, True, 0.6)
+          out = m.export_3mf("smoke.3mf")
+          assert len(out["objects"][0]["parts"]) == 2, out
+          print("export ok:", out["saved"])
+
+      - name: Build app folder (ShellStudio\ShellStudio.exe)
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name ShellStudio
+          --icon studio/icon.ico --add-data "studio;studio"
+          --collect-all manifold3d --collect-data trimesh --collect-all webview
+          --hidden-import sd_impl --hidden-import studio_engine
+          --exclude-module matplotlib --exclude-module tkinter
+          shell_studio.py
+
+      - name: Build single-file exe
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name ShellStudio-portable
+          --icon studio/icon.ico --add-data "studio;studio"
+          --collect-all manifold3d --collect-data trimesh --collect-all webview
+          --hidden-import sd_impl --hidden-import studio_engine
+          --exclude-module matplotlib --exclude-module tkinter
+          shell_studio.py
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item samples dist/ShellStudio/samples -Recurse
+          Compress-Archive -Path dist/ShellStudio -DestinationPath dist/ShellStudio-windows.zip
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShellStudio-windows
+          path: |
+            dist/ShellStudio-windows.zip
+            dist/ShellStudio-portable.exe
+
+      - name: Publish release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ShellStudio-windows.zip
+            dist/ShellStudio-portable.exe
+          generate_release_notes: true

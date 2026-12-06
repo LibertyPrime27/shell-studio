@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shell Studio</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.min.js", "three/addons/": "./vendor/" } }
+</script>
+</head>
+<body>
+<header>
+  <div class="brand"><img src="icon.svg" alt=""> Shell Studio</div>
+  <div class="views">
+    <span class="lbl">Camera</span>
+    <button data-view="top">Top</button><button data-view="front">Front</button><button data-view="back">Back</button>
+    <button data-view="left">Left</button><button data-view="right">Right</button><button data-view="bottom">Bottom</button>
+    <button id="xrayBtn" class="toggle" title="See through the shell: shows the real printed color parts and how deep they go">X-ray</button>
+  </div>
+  <div class="export">
+    <input id="exportPath" placeholder="Export path (blank = next to the model, _designed.3mf)">
+    <button id="exportBtn" class="primary">Export 3MF</button>
+  </div>
+</header>
+
+<main>
+  <aside id="left">
+    <section>
+      <h3>Shell / part</h3>
+      <div class="row"><button id="importShellBtn" class="primary">Import shell…</button><span class="muted small">STL · OBJ · 3MF</span></div>
+      <div class="row"><input id="modelPath" placeholder="…or paste a path: C:\models\shell.3mf"><button id="loadBtn">Open</button></div>
+      <div id="modelInfo" class="muted small"></div>
+      <div id="orientBox" hidden>
+        <div class="muted small">Which side gets the design? The face should point up (Top camera).</div>
+        <div class="row wrap">
+          <button id="autoFace" title="Turn the side with the most surface to face up">Auto face-up</button>
+          <button data-rot="x" title="Rotate 90° around X">⟳ X</button>
+          <button data-rot="y" title="Rotate 90° around Y">⟳ Y</button>
+          <button data-rot="z" title="Rotate 90° around Z">⟳ Z</button>
+          <button id="resetRot" title="Back to the file's orientation">Reset</button>
+        </div>
+      </div>
+      <details id="libBox"><summary>Shell library</summary><ul id="libList"></ul></details>
+    </section>
+
+    <section>
+      <h3>Filaments (slots)</h3>
+      <label class="field">Printer <select id="printer">
+        <option value="bambu">Bambu Lab (AMS)</option>
+        <option value="anycubic">Anycubic (ACE)</option>
+        <option value="other">Other / generic</option></select></label>
+      <div id="slots"></div>
+      <div class="row"><button id="addSlot" title="Add a filament slot (two AMS / ACE units = 8 slots)">+ Add color</button><button id="saveSlots" class="primary">Save colors</button></div>
+      <label class="field">Shell prints in <select id="baseColor"></select></label>
+    </section>
+
+    <section>
+      <h3>Designs crossing holes</h3>
+      <div class="seg" id="holeMode">
+        <button data-mode="cut">Cut out, keep going</button>
+        <button data-mode="warn">Just warn me</button>
+      </div>
+      <div id="rimBox">
+        <div class="muted small" style="margin-top:8px">Raised rims around holes (like thumbstick rings):</div>
+        <div class="seg" id="rimMode">
+          <button data-rim="around" title="Leave raised rims blank">Go around</button>
+          <button data-rim="color" title="Color the top of raised rims">Color them</button>
+          <button data-rim="inside" title="Color the rim and down the inside wall of its hole to the bottom edge (not under the shell)">Color + inside walls</button>
+        </div>
+      </div>
+      <label class="field">Gap around holes <input id="clearance" type="number" min="0" max="5" step="0.1"> mm</label>
+      <div class="muted small" id="holeHelp"></div>
+    </section>
+
+    <section>
+      <h3>Print settings</h3>
+      <label class="field">Layer height <input id="layerH" type="number" min="0.04" max="0.4" step="0.02"> mm</label>
+      <label class="field">Default color depth <input id="defDepth" type="number" min="0.2" max="3" step="0.1"> mm</label>
+      <div class="muted small" id="depthHelp"></div>
+      <label class="field check"><input id="askFinish" type="checkbox"> Ask how to apply each new design</label>
+    </section>
+
+    <section>
+      <h3>Add designs</h3>
+      <div class="drop-hint">Drag files onto the model — SVG, PNG/JPG/WEBP (traced to SVG), or 3D logos (STL/OBJ/3MF). They land where you drop them.</div>
+      <div class="row">
+        <button id="addFileBtn">Add file…</button>
+        <button id="addTextBtn">Add text</button>
+        <input id="fileInput" type="file" accept=".svg,.png,.jpg,.jpeg,.webp,.bmp,.gif,.stl,.obj,.3mf,.ply" multiple hidden>
+        <input id="shellInput" type="file" accept=".stl,.obj,.3mf,.ply" hidden>
+      </div>
+    </section>
+
+    <section class="grow">
+      <h3>Designs <span class="muted small">(lower = on top)</span></h3>
+      <ul id="decalList"></ul>
+    </section>
+  </aside>
+
+  <div id="viewport">
+    <canvas id="three"></canvas>
+    <div id="emptyMsg">Import a shell or part to decorate (button on the left, or drop an STL / OBJ / 3MF here)</div>
+    <div id="xrayLegend" hidden></div>
+    <div id="help">Left-drag: rotate · Right-drag: pan · Wheel: zoom · Drag a design to move it · Corner squares: resize · Round knob: rotate<br>
+      Keys: arrows nudge (Shift = 5 mm) · R / Shift+R rotate 15° · + / − resize · Ctrl+D duplicate · Delete remove · Esc deselect · X x-ray</div>
+    <div id="busy" hidden>Working…</div>
+  </div>
+
+  <aside id="right">
+    <div id="noSel" class="muted">Select a design to edit it.</div>
+    <div id="props" hidden>
+      <h3 id="propTitle">Design</h3>
+      <label class="field" id="textField">Text <input id="pText"></label>
+      <label class="field">Width <input id="pWidth" type="number" min="2" max="400" step="0.5"> mm</label>
+      <label class="field">Rotation <input id="pRot" type="number" step="1"> °</label>
+      <label class="field check"><input id="pMirror" type="checkbox"> Mirror</label>
+      <label class="field">Projected from <select id="pView">
+        <option value="top">top</option><option value="front">front</option><option value="back">back</option>
+        <option value="left">left</option><option value="right">right</option><option value="bottom">bottom</option></select></label>
+
+      <h4>Finish</h4>
+      <div class="seg" id="pStyle">
+        <button data-style="inlay" title="Flush with the surface - looks like a printed image">Flat</button>
+        <button data-style="engrave" title="Cut into the surface">Engrave</button>
+        <button data-style="raised" title="Sticks out from the surface">Raise</button>
+      </div>
+      <label class="field"><span id="depthLbl">Depth</span> <input id="pDepth" type="number" min="0.2" max="3" step="0.1"> mm</label>
+      <div class="muted small" id="pLayers"></div>
+      <div id="engraveOpts">
+        <label class="field check"><input id="pFill" type="checkbox"> Color the engraved area</label>
+        <label class="field" id="floorField">Color layer <input id="pFloor" type="number" min="0.2" max="2" step="0.1"> mm</label>
+      </div>
+      <label class="field check" id="reliefField"><input id="pRelief" type="checkbox"> Raise with the logo's own 3D shape</label>
+      <div class="warn" id="thickWarn"></div>
+
+      <h4>Colors</h4>
+      <div id="pColors"></div>
+
+      <div class="row actions">
+        <button id="saveSvgBtn" title="Save this design as an SVG file in Downloads">Save SVG</button>
+        <button id="dupBtn">Duplicate</button>
+        <button id="delBtn" class="danger">Delete</button>
+      </div>
+      <div id="pWarn" class="warn"></div>
+    </div>
+  </aside>
+</main>
+
+<footer id="status">Ready.</footer>
+
+<dialog id="exportDlg">
+  <h3>Exported</h3>
+  <div id="exportBody"></div>
+  <div class="row"><button id="showFolder">Show in folder</button><button id="closeDlg" class="primary">OK</button></div>
+</dialog>
+
+<dialog id="importDlg">
+  <h3 id="impTitle">Add design</h3>
+  <div id="impAsk" class="askbox" hidden>
+    <div>Is this a new shell/part to decorate, or a 3D design (logo) to put on the current shell?</div>
+    <div class="row"><button id="impAsShell">New shell / part</button><button id="impAsDesign" class="primary">Design on this shell</button></div>
+  </div>
+  <div id="impMain">
+    <div class="impPreview">
+      <figure id="impOrigFig"><img id="impOrig" alt=""><figcaption>Original</figcaption></figure>
+      <figure><div id="impSvg" class="svgbox"></div><figcaption id="impSvgCap">As vector (SVG)</figcaption></figure>
+    </div>
+    <div id="impTrace">
+      <h4>Convert to SVG</h4>
+      <label class="field">Colors <select id="tColors"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></label>
+      <label class="field" id="tColorRow">Print in <select id="tColor"></select></label>
+      <label class="field check"><input id="tRemoveBg" type="checkbox"> Remove background</label>
+      <label class="field check"><input id="tInvert" type="checkbox"> Invert</label>
+      <label class="field">Threshold <input id="tThreshold" type="range" min="10" max="245"></label>
+      <label class="field">Smoothing <input id="tSmooth" type="range" min="0" max="1.5" step="0.05"></label>
+    </div>
+    <div id="impMeshInfo" class="muted small"></div>
+    <h4>How should it go on?</h4>
+    <div class="seg" id="impFinish">
+      <button data-f="inlay">Flat color</button>
+      <button data-f="engrave">Engrave</button>
+      <button data-f="engrave_fill">Engrave + color</button>
+      <button data-f="raised">Raise</button>
+    </div>
+    <label class="field"><span id="impDepthLbl">Depth</span> <input id="impDepth" type="number" min="0.2" max="3" step="0.1"> mm <span id="impLayers" class="muted small"></span></label>
+    <label class="field check" id="impReliefRow"><input id="impRelief" type="checkbox" checked> Raise with the logo's own 3D shape</label>
+    <label class="field check"><input id="impRemember" type="checkbox"> Don't ask again (use this every time)</label>
+    <div class="row end">
+      <button id="impSaveSvg" title="Save the traced SVG to Downloads">Save SVG</button>
+      <button id="impCancel">Cancel</button>
+      <button id="impOk" class="primary">Add to shell</button>
+    </div>
+  </div>
+</dialog>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

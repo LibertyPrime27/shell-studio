@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+build/
+dist/
+studio_data/
+*.spec
+*.3mf.tmp
