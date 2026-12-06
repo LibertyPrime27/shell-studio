@@ -8,7 +8,7 @@ Drag SVGs, pictures or 3D logos onto a shell, watch them wrap onto the curved su
 
 ## Download
 
-Grab **ShellStudio-windows.zip** (unzip, run `ShellStudio.exe`) or the single-file **ShellStudio-portable.exe** from [Releases](../../releases/latest). Windows 10/11, runs fully offline.
+Grab **ShellStudio-Setup.exe** from [Releases](../../releases/latest) (or the zip / single-file portable exe). Windows 10/11, no admin needed, runs fully offline.
 
 ## Features
 
@@ -22,6 +22,9 @@ Grab **ShellStudio-windows.zip** (unzip, run `ShellStudio.exe`) or the single-fi
 - **Color depth in layers** — set how deep color goes and see how many printed layers that makes at your layer height.
 - **X-ray** — see the real printed parts inside a see-through shell before slicing.
 - **Up to 16 filaments** — one or several AMS / ACE units; slots are labeled the way your printer names them.
+- **Colors on import** — colored SVGs, pictures (colors auto-detected) and colored 3D logos come in as one color, matched to your filaments, or with their own colors to repaint.
+- **Paint tools** — pencil, brush, bucket, eraser and color picker on the model; split a design into parts and edit each alone; multi-select; undo/redo.
+- **AI apps (MCP)** — one click adds the Shell Studio tools to Claude Desktop, Claude Code, LM Studio / Bionic, Cursor, VS Code or Windsurf. The exe doubles as the MCP server (`ShellStudio.exe --mcp`) and shares your filament slots.
 
 ![X-ray view](docs/img/xray.jpg)
 

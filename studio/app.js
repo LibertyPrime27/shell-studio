@@ -5,29 +5,27 @@ import { OrbitControls } from 'three/addons/OrbitControls.js';
 const VIEWS = ['top', 'front', 'back', 'left', 'right', 'bottom'];
 const VIEW_D = { top: [0, 0, -1], bottom: [0, 0, 1], front: [0, 1, 0], back: [0, -1, 0], left: [1, 0, 0], right: [-1, 0, 0] };
 const REF_W = 100;
+const MAX_SLOTS = 16;
 const $ = (id) => document.getElementById(id);
 let slots = [];
 let project = { decals: [], base_color: null, export_path: '', orient: [] };
-let settings = { hole_mode: 'cut', clearance: 1.0, rim_mode: 'around', layer_height: 0.2, default_depth: 0.6, ask_finish: true, default_finish: 'inlay', printer: 'bambu' };
-const MAX_SLOTS = 16;
-function slotLabel(i) {   // 0-based slot -> how the printer names it
-  const unit = Math.floor(i / 4) + 1, pos = i % 4 + 1;
-  if (settings.printer === 'bambu') return `AMS ${unit}·${pos}`;
-  if (settings.printer === 'anycubic') return `ACE ${unit}·${pos}`;
-  return `#${i + 1}`;
-}
-const slotName = (i) => `${i + 1} · ${slots[i] ? slots[i][0] : ''} (${slotLabel(i)})`;
+let settings = { hole_mode: 'cut', clearance: 1.0, rim_mode: 'around', layer_height: 0.2, default_depth: 0.6, ask_finish: true, default_finish: 'inlay', printer: 'anycubic' };
 let library = [];
 let viewInfo = {};
 let shapes = {};
+let lastShapes = {};           // decal id -> last good shapes (shown while new ones load)
 let checks = {};
-let selId = null;
+let selIds = new Set();        // selected designs
+let primaryId = null;          // the one the properties panel edits
 let hasModel = false;
 let modelCenter = new THREE.Vector3();
 let modelSize = 100;
 let faceView = 'top';
+let tool = 'select';
+let paintColor = null;
+let brushSize = 2.0;
 
-// ------------------------------------------------------------------ api
+// ------------------------------------------------------------------ helpers
 async function api(path, body, raw) {
   const opt = body === undefined ? {} : { method: 'POST', body: raw ? body : JSON.stringify(body),
     headers: raw ? {} : { 'Content-Type': 'application/json' } };
@@ -49,6 +47,32 @@ async function guarded(fn, label) {
 }
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const layersOf = (mm) => Math.max(1, Math.round(mm / (settings.layer_height || 0.2)));
+const stem = (p) => String(p || 'design').split(/[\\/]/).pop().replace(/\.[^.]+$/, '');
+const newId = () => 'd' + Math.random().toString(36).slice(2, 9);
+function slotLabel(i) {
+  const unit = Math.floor(i / 4) + 1, pos = i % 4 + 1;
+  if (settings.printer === 'bambu') return `AMS ${unit}·${pos}`;
+  if (settings.printer === 'anycubic') return `ACE ${unit}·${pos}`;
+  return `#${i + 1}`;
+}
+const slotName = (i) => `${i + 1} · ${slots[i] ? slots[i][0] : ''} (${slotLabel(i)})`;
+function slotOf(hex) {
+  const rgb = (h) => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+  const a = rgb(String(hex).toUpperCase()); let best = 0, bd = 1e9;
+  slots.forEach((s, i) => { const b = rgb(s[1]); const dd = (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2; if (dd < bd) { bd = dd; best = i; } });
+  return best;
+}
+const snap = (hex) => slots[slotOf(hex)][1];
+const isSlot = (hex) => slots.some(s => s[1].toUpperCase() === String(hex).toUpperCase());
+const baseColor = () => project.base_color || slots[slots.length - 1][1];
+function accentColor() { const s = slots.find(s => s[1].toUpperCase() !== baseColor().toUpperCase()); return s ? s[1] : slots[0][1]; }
+function shade(hex, k) { const c = new THREE.Color(hex); c.multiplyScalar(k); return '#' + c.getHexString(); }
+function lighten(hex, k) { const c = new THREE.Color(hex); c.lerp(new THREE.Color(1, 1, 1), k); return '#' + c.getHexString(); }
+function slotOptions(sel, cur) {
+  sel.innerHTML = '';
+  slots.forEach((s, i) => { const o = document.createElement('option'); o.value = s[1]; o.textContent = slotName(i); if (cur && s[1].toUpperCase() === cur.toUpperCase()) o.selected = true; sel.appendChild(o); });
+}
+const swatch = (c) => `<span class="sw" style="background:${c}"></span>`;
 
 // ------------------------------------------------------------------ three.js scene
 const canvas = $('three');
@@ -62,6 +86,8 @@ camera.up.set(0, 0, 1);
 const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
 controls.dampingFactor = 0.15;
+const ORBIT_SELECT = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+const ORBIT_PAINT = { LEFT: null, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE };
 
 const MAXV = 6;
 const viewTex = {};
@@ -139,7 +165,8 @@ async function uploadModel(file) {
 }
 async function afterModelLoaded(r) {
   if (r.project) project = r.project;
-  shapes = {}; checks = {}; selId = null;
+  project.decals.forEach(normalizeDecal);
+  shapes = {}; lastShapes = {}; checks = {}; selIds = new Set(); primaryId = null;
   await loadMeshGeometry();
   $('modelPath').value = r.loaded || project.model_path || '';
   const b = (r.bodies || []).map(x => (x.size_mm || []).join(' × ') + ' mm' + (x.solid_ok === false ? ' (not a closed solid!)' : '')).join(', ');
@@ -147,12 +174,20 @@ async function afterModelLoaded(r) {
   $('modelInfo').title = (r.warnings || []).join('\n');
   faceView = r.face_view || 'top';
   $('orientBox').hidden = false;
+  $('toolbar').hidden = false;
   for (const d of project.decals) await guarded(() => ensureShapes(d));
-  renderSlots();
+  renderSlots(); showLastExport();
   setCamera('top');
+  resetHistory();
   markAll(); scheduleCheck(); refreshLibrary();
   status(faceView !== 'top' ? `Model loaded. Its biggest face points ${faceView} — use "Auto face-up" if the design side isn't facing up.` : 'Model loaded.');
   if (xrayOn) refreshXray();
+}
+function normalizeDecal(d) {
+  d.colors = d.colors || {}; d.fills = d.fills || []; d.params = d.params || {};
+  d.color_mode = d.color_mode || 'match';
+  if (d.kind === 'paint') { d.strokes = d.strokes || []; d.base_w = d.base_w || 1; d.base_h = d.base_h || 1; }
+  return d;
 }
 async function loadMeshGeometry() {
   const buf = await api('/api/mesh');
@@ -186,9 +221,7 @@ async function rotateModel(body) {
     status('Rotated. Designs keep their spot in each view — re-place them if needed.');
   }, 'Rotate');
 }
-function refreshLibrary() {
-  api('/api/state').then(st => { library = st.library; renderLibrary(); }).catch(() => {});
-}
+function refreshLibrary() { api('/api/state').then(st => { library = st.library; renderLibrary(); }).catch(() => {}); }
 function renderLibrary() {
   const ul = $('libList'); ul.innerHTML = '';
   if (!library.length) { ul.innerHTML = '<li class="muted small">Shells you open show up here.</li>'; return; }
@@ -203,7 +236,6 @@ function renderLibrary() {
     ul.appendChild(li);
   }
 }
-
 async function ensureView(view, force = false) {
   if (viewInfo[view] && !force) return viewInfo[view];
   const info = await api(`/api/view_info?view=${view}&clearance=${settings.clearance}&rim_mode=${settings.rim_mode}`);
@@ -232,28 +264,68 @@ async function ensureView(view, force = false) {
 function markAll() { for (const v of Object.keys(viewTex)) viewTex[v].dirty = true; updateBase(); renderList(); renderProps(); }
 function markView(v) { if (viewTex[v]) viewTex[v].dirty = true; }
 
-// ------------------------------------------------------------------ decals
-const shapeKey = (d) => JSON.stringify([d.kind, d.asset || null, d.params || {}, slots]);
+// ------------------------------------------------------------------ decal shapes & colors
+const shapeKey = (d) => JSON.stringify([d.kind, d.asset || null, d.params || {}, d.color_mode || 'match', d.strokes || null, d.base_w || null, d.base_h || null, slots]);
 async function ensureShapes(d) {
   const k = shapeKey(d);
   if (!shapes[k]) shapes[k] = await api('/api/shapes', { decal: d });
+  lastShapes[d.id] = shapes[k];
   return shapes[k];
 }
-const getShapes = (d) => shapes[shapeKey(d)];
+const freshShapes = (d) => shapes[shapeKey(d)];
+const getShapes = (d) => freshShapes(d) || (d.kind === 'paint' ? null : lastShapes[d.id]);
 const decalById = (id) => project.decals.find(d => d.id === id);
-const selected = () => decalById(selId);
-function frameSize(d) { const s = getShapes(d); return s ? [d.width, d.width * s.frame[1] / s.frame[0]] : [d.width, d.width]; }
-function slotOf(hex) {
-  const rgb = (h) => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
-  const a = rgb(hex.toUpperCase()); let best = 0, bd = 1e9;
-  slots.forEach((s, i) => { const b = rgb(s[1]); const dd = (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2; if (dd < bd) { bd = dd; best = i; } });
-  return best;
+const selected = () => decalById(primaryId);
+const selectedAll = () => project.decals.filter(d => selIds.has(d.id));
+function frameSize(d) {
+  const s = getShapes(d);
+  if (s) return [d.width, d.width * s.frame[1] / s.frame[0]];
+  if (d.kind === 'paint') return [d.width, d.width * (d.base_h || 1) / (d.base_w || 1)];
+  return [d.width, d.width];
 }
-const snap = (hex) => slots[slotOf(hex)][1];
-const layerColor = (d, orig) => snap((d.colors || {})[orig.toUpperCase()] || orig);
-const baseColor = () => project.base_color || slots[slots.length - 1][1];
-function accentColor() { const s = slots.find(s => s[1].toUpperCase() !== baseColor().toUpperCase()); return s ? s[1] : slots[0][1]; }
-const newId = () => 'd' + Math.random().toString(36).slice(2, 9);
+function layerColor(d, orig) {
+  const o = (d.colors || {})[orig.toUpperCase()];
+  if (o) return snap(o);
+  return d.color_mode === 'keep' ? orig.toUpperCase() : snap(orig);
+}
+function ringContains(r, x, y) {
+  let inside = false;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+    const [xi, yi] = r[i], [xj, yj] = r[j];
+    if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
+  }
+  return inside;
+}
+const polyContains = (p, x, y) => ringContains(p.o, x, y) && !p.h.some(h => ringContains(h, x, y));
+function finalColors(d, s) {   // color of every separate shape after slot overrides and bucket fills
+  const out = s.layers.map(L => L.polys.map(() => layerColor(d, L.color)));
+  for (const f of (d.fills || [])) {
+    const x = f.x * REF_W, y = f.y * REF_W;
+    let done = false;
+    for (let li = s.layers.length - 1; li >= 0 && !done; li--) {
+      const polys = s.layers[li].polys;
+      for (let pi = 0; pi < polys.length; pi++) if (polyContains(polys[pi], x, y)) { out[li][pi] = snap(f.c); done = true; break; }
+    }
+  }
+  return out;
+}
+function needsPaint(d) {
+  const s = getShapes(d); if (!s || (d.style === 'engrave' && !d.fill)) return [];
+  const bad = new Set();
+  finalColors(d, s).flat().forEach(c => { if (!isSlot(c)) bad.add(c); });
+  return [...bad];
+}
+function shapeAt(d, u, v) {   // which separate shape of decal d is at view point (u,v)
+  const s = getShapes(d); if (!s) return null;
+  const [lx, ly] = toLocal(d, u, v);
+  const x = lx * REF_W / d.width, y = ly * REF_W / d.width;
+  const cols = finalColors(d, s);
+  for (let li = s.layers.length - 1; li >= 0; li--) {
+    const polys = s.layers[li].polys;
+    for (let pi = 0; pi < polys.length; pi++) if (polyContains(polys[pi], x, y)) return { li, pi, color: cols[li][pi], lx, ly };
+  }
+  return null;
+}
 function toLocal(d, u, v) {
   const a = -d.rot * Math.PI / 180, x = u - d.u, y = v - d.v;
   let lx = x * Math.cos(a) - y * Math.sin(a); const ly = x * Math.sin(a) + y * Math.cos(a);
@@ -265,8 +337,6 @@ function toUV(d, x, y) {
   const a = d.rot * Math.PI / 180;
   return [d.u + x * Math.cos(a) - y * Math.sin(a), d.v + x * Math.sin(a) + y * Math.cos(a)];
 }
-function shade(hex, k) { const c = new THREE.Color(hex); c.multiplyScalar(k); return '#' + c.getHexString(); }
-function lighten(hex, k) { const c = new THREE.Color(hex); c.lerp(new THREE.Color(1, 1, 1), k); return '#' + c.getHexString(); }
 function polyPath(polys, P, xf) {
   const p2 = new Path2D();
   for (const poly of polys) for (const ring of [poly.o, ...poly.h]) {
@@ -274,6 +344,12 @@ function polyPath(polys, P, xf) {
     p2.closePath();
   }
   return p2;
+}
+function displayColor(d, c) {
+  if (d.style === 'engrave' && !d.fill) return shade(baseColor(), 0.55);
+  if (d.style === 'engrave') return shade(c, 0.85);
+  if (d.style === 'raised') return lighten(c, 0.08);
+  return c;
 }
 function drawView(view) {
   const vt = viewTex[view]; vt.dirty = false;
@@ -285,16 +361,22 @@ function drawView(view) {
   const info = viewInfo[view];
   for (const d of project.decals) {
     if (d.view !== view || d.hidden) continue;
-    const s = getShapes(d); if (!s) continue;
-    const k = d.width / REF_W;
-    for (const L of s.layers) {
-      let fill = layerColor(d, L.color);
-      if (d.style === 'engrave' && !d.fill) fill = shade(baseColor(), 0.55);
-      else if (d.style === 'engrave') fill = shade(fill, 0.85);
-      else if (d.style === 'raised') fill = lighten(fill, 0.08);
-      ctx.fillStyle = fill;
-      ctx.fill(polyPath(L.polys, P, (x, y) => toUV(d, x * k, y * k)), 'evenodd');
+    const s = getShapes(d);
+    if (s) {
+      const k = d.width / REF_W;
+      const cols = finalColors(d, s);
+      const groups = {};
+      s.layers.forEach((L, li) => L.polys.forEach((poly, pi) => { (groups[cols[li][pi]] = groups[cols[li][pi]] || []).push(poly); }));
+      for (const [c, polys] of Object.entries(groups)) {
+        ctx.fillStyle = displayColor(d, c);
+        ctx.fill(polyPath(polys, P, (x, y) => toUV(d, x * k, y * k)), 'evenodd');
+        if (!isSlot(c) && !(d.style === 'engrave' && !d.fill)) {   // not a loaded filament yet: hatch it
+          ctx.save(); ctx.strokeStyle = '#ff40a0'; ctx.lineWidth = Math.max(1, 0.25 / res); ctx.setLineDash([6, 4]);
+          ctx.stroke(polyPath(polys, P, (x, y) => toUV(d, x * k, y * k))); ctx.restore();
+        }
+      }
     }
+    if (d.kind === 'paint' && (!freshShapes(d) || (painting && painting.d === d))) drawStrokesLive(ctx, d, P, res);
     const ov = (checks[d.id] || {}).overlap_mm2 || 0;
     if (settings.hole_mode === 'warn' && ov > 0.05) outlineFrame(ctx, d, P, '#ff4040', [6, 4]);
   }
@@ -303,13 +385,26 @@ function drawView(view) {
     ctx.fill(polyPath(info.exclusion, P), 'evenodd');
     ctx.restore();
   }
-  if (info && info.rims && info.rims.length && selected() && selected().view === view) {   // show detected rims while editing
+  const prim = selected();
+  if (info && info.rims && info.rims.length && prim && prim.view === view) {
     ctx.save(); ctx.strokeStyle = settings.rim_mode === 'around' ? '#ffffff55' : '#ffd84d66'; ctx.lineWidth = Math.max(1, 0.2 / res); ctx.setLineDash([4, 4]);
     ctx.stroke(polyPath(info.rims, P)); ctx.restore();
   }
-  const sd = selected();
-  if (sd && sd.view === view && !sd.hidden) drawHandles(ctx, sd, P, res);
+  for (const d of selectedAll()) if (d.view === view && !d.hidden) drawHandles(ctx, d, P, res, d.id === primaryId && selIds.size === 1);
   vt.tex.needsUpdate = true;
+}
+function drawStrokesLive(ctx, d, P, res) {
+  const sc = d.width / (d.base_w || 1);
+  ctx.save(); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const st of d.strokes) {
+    if (st.erase) continue;
+    ctx.strokeStyle = displayColor(d, snap(st.c)); ctx.fillStyle = ctx.strokeStyle;
+    ctx.lineWidth = Math.max(1, st.w * sc / res);
+    const pts = st.pts.map(([x, y]) => P(...toUV(d, x * sc, y * sc)));
+    if (pts.length === 1) { ctx.beginPath(); ctx.arc(pts[0][0], pts[0][1], ctx.lineWidth / 2, 0, Math.PI * 2); ctx.fill(); continue; }
+    ctx.beginPath(); pts.forEach(([x, y], j) => j ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.stroke();
+  }
+  ctx.restore();
 }
 function framePts(d) {
   const [w, h] = frameSize(d);
@@ -322,23 +417,25 @@ function outlineFrame(ctx, d, P, color, dash) {
 }
 function handleSize(d) { const [w, h] = frameSize(d); return Math.max(1.6, Math.min(4, Math.min(w, h) * 0.08)); }
 function rotKnob(d) { const [, h] = frameSize(d); return toUV(d, 0, h / 2 + handleSize(d) * 2.6); }
-function drawHandles(ctx, d, P, res) {
+function drawHandles(ctx, d, P, res, withHandles) {
   const lw = Math.max(1.5, 0.25 / res);
   ctx.save();
-  ctx.lineWidth = lw; ctx.strokeStyle = '#ffffff'; ctx.setLineDash([lw * 4, lw * 3]);
+  ctx.lineWidth = lw; ctx.strokeStyle = withHandles ? '#ffffff' : '#7fb0ff'; ctx.setLineDash([lw * 4, lw * 3]);
   ctx.beginPath(); framePts(d).forEach(([u, v], j) => { const [x, y] = P(u, v); j ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
   ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
-  const hs = handleSize(d) / res;
-  ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#000000';
-  for (const [u, v] of framePts(d)) { const [x, y] = P(u, v); ctx.fillRect(x - hs / 2, y - hs / 2, hs, hs); ctx.strokeRect(x - hs / 2, y - hs / 2, hs, hs); }
-  const [, h] = frameSize(d);
-  const [tx, ty] = P(...toUV(d, 0, h / 2)), [kx, ky] = P(...rotKnob(d));
-  ctx.strokeStyle = '#ffffff'; ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(kx, ky); ctx.stroke();
-  ctx.beginPath(); ctx.arc(kx, ky, hs * 0.6, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = '#000'; ctx.stroke();
+  if (withHandles && tool === 'select') {
+    const hs = handleSize(d) / res;
+    ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#000000';
+    for (const [u, v] of framePts(d)) { const [x, y] = P(u, v); ctx.fillRect(x - hs / 2, y - hs / 2, hs, hs); ctx.strokeRect(x - hs / 2, y - hs / 2, hs, hs); }
+    const [, h] = frameSize(d);
+    const [tx, ty] = P(...toUV(d, 0, h / 2)), [kx, ky] = P(...rotKnob(d));
+    ctx.strokeStyle = '#ffffff'; ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(kx, ky); ctx.stroke();
+    ctx.beginPath(); ctx.arc(kx, ky, hs * 0.6, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = '#000'; ctx.stroke();
+  }
   ctx.restore();
 }
 
-// ------------------------------------------------------------------ picking & dragging
+// ------------------------------------------------------------------ picking
 const ray = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
 function setRay(ev) {
@@ -369,53 +466,78 @@ function bestView(n) {
   return best;
 }
 function insideFrame(d, u, v) { const [x, y] = toLocal(d, u, v); const [w, h] = frameSize(d); return Math.abs(x) <= w / 2 && Math.abs(y) <= h / 2; }
+function decalsAt(hit, filter) {   // designs under a surface point, topmost first
+  const out = [];
+  for (let i = project.decals.length - 1; i >= 0; i--) {
+    const d = project.decals[i];
+    if (d.hidden || !viewInfo[d.view] || (filter && !filter(d))) continue;
+    if (hit.normal.dot(new THREE.Vector3(...viewInfo[d.view].D)) > -0.04) continue;
+    const [u, v] = uvOfPoint(d.view, hit.point);
+    if (insideFrame(d, u, v)) out.push({ d, u, v });
+  }
+  return out;
+}
 
-let drag = null;
+// ------------------------------------------------------------------ pointer: select / move / paint
+let drag = null, painting = null;
 canvas.addEventListener('pointerdown', (ev) => {
-  if (ev.button !== 0 || !hasModel || xrayOn) return;
+  if (!hasModel || xrayOn) return;
+  if (tool !== 'select') {
+    if (ev.button !== 0) return;   // right / middle drag still move the view
+    ev.stopImmediatePropagation(); ev.preventDefault();
+    paintDown(ev);
+    return;
+  }
+  if (ev.button !== 0) return;
   setRay(ev);
-  const sd = selected();
-  if (sd && !sd.hidden) {
-    const uv = uvOnPlane(sd.view);
+  const add = ev.shiftKey || ev.ctrlKey || ev.metaKey;
+  const prim = selected();
+  if (prim && !prim.hidden && !add) {
+    const uv = uvOnPlane(prim.view);
     if (uv) {
-      const hs = handleSize(sd) * 1.3;
+      const hs = handleSize(prim) * 1.3;
       const near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) <= hs;
       let mode = null;
-      if (near(uv, rotKnob(sd))) mode = 'rotate';
-      else if (framePts(sd).some(p => near(uv, p))) mode = 'scale';
-      else if (insideFrame(sd, uv[0], uv[1])) mode = 'move';
-      if (mode) return startDrag(ev, sd, mode, uv);
+      if (selIds.size === 1 && near(uv, rotKnob(prim))) mode = 'rotate';
+      else if (selIds.size === 1 && framePts(prim).some(p => near(uv, p))) mode = 'scale';
+      else if (selectedAll().some(d => d.view === prim.view && insideFrame(d, uv[0], uv[1]))) mode = 'move';
+      if (mode) return startDrag(ev, prim, mode, uv);
     }
   }
   const hit = hitMesh();
   if (hit) {
-    for (let i = project.decals.length - 1; i >= 0; i--) {
-      const d = project.decals[i];
-      if (d.hidden || !viewInfo[d.view]) continue;
-      if (hit.normal.dot(new THREE.Vector3(...viewInfo[d.view].D)) > -0.04) continue;
-      const [u, v] = uvOfPoint(d.view, hit.point);
-      if (insideFrame(d, u, v)) { select(d.id); return startDrag(ev, d, 'move', uvOnPlane(d.view) || [u, v]); }
+    const hits = decalsAt(hit);
+    if (hits.length) {
+      const { d, u, v } = hits[0];
+      if (add) { toggleSelect(d.id); return stopEv(ev); }
+      if (!selIds.has(d.id)) select(d.id); else { primaryId = d.id; renderProps(); }
+      return startDrag(ev, d, 'move', uvOnPlane(d.view) || [u, v]);
     }
   }
-  if (selId) {
+  if (selIds.size && !add) {
     const sx = ev.clientX, sy = ev.clientY;
     const up = (e2) => { canvas.removeEventListener('pointerup', up); if (Math.hypot(e2.clientX - sx, e2.clientY - sy) < 4) select(null); };
     canvas.addEventListener('pointerup', up);
   }
 }, { capture: true });
+function stopEv(ev) { ev.stopImmediatePropagation(); ev.preventDefault(); }
 function startDrag(ev, d, mode, uv) {
-  ev.stopImmediatePropagation(); ev.preventDefault();
+  stopEv(ev);
   controls.enabled = false;
   canvas.setPointerCapture(ev.pointerId);
-  drag = { d, mode, uv0: uv, u0: d.u, v0: d.v, w0: d.width, r0: d.rot };
+  const group = mode === 'move' ? selectedAll().filter(x => x.view === d.view) : [d];
+  if (!group.includes(d)) group.push(d);
+  drag = { d, mode, uv0: uv, start: group.map(x => ({ x, u: x.u, v: x.v })), w0: d.width, r0: d.rot, u0: d.u, v0: d.v };
 }
 canvas.addEventListener('pointermove', (ev) => {
+  if (painting) { paintMove(ev); return; }
   if (!drag) { canvas.style.cursor = hoverCursor(ev); return; }
   setRay(ev);
   const uv = uvOnPlane(drag.d.view); if (!uv) return;
   const d = drag.d;
-  if (drag.mode === 'move') { d.u = drag.u0 + uv[0] - drag.uv0[0]; d.v = drag.v0 + uv[1] - drag.uv0[1]; }
-  else if (drag.mode === 'scale') {
+  if (drag.mode === 'move') {
+    for (const s of drag.start) { s.x.u = s.u + uv[0] - drag.uv0[0]; s.x.v = s.v + uv[1] - drag.uv0[1]; }
+  } else if (drag.mode === 'scale') {
     const r0 = Math.hypot(drag.uv0[0] - drag.u0, drag.uv0[1] - drag.v0), r1 = Math.hypot(uv[0] - d.u, uv[1] - d.v);
     d.width = Math.max(2, Math.min(400, drag.w0 * r1 / Math.max(0.01, r0)));
   } else {
@@ -426,21 +548,167 @@ canvas.addEventListener('pointermove', (ev) => {
   }
   markView(d.view); renderPropsValues();
 });
-canvas.addEventListener('pointerup', () => { if (!drag) return; drag = null; controls.enabled = true; changed(); });
+canvas.addEventListener('pointerup', (ev) => {
+  if (painting) { paintUp(ev); return; }
+  if (!drag) return; drag = null; controls.enabled = true; changed();
+});
 function hoverCursor(ev) {
+  if (tool !== 'select') return tool === 'eyedrop' || tool === 'bucket' ? 'cell' : 'crosshair';
   const sd = selected(); if (!sd || sd.hidden || !hasModel || xrayOn) return '';
   setRay(ev);
   const uv = uvOnPlane(sd.view); if (!uv) return '';
   const hs = handleSize(sd) * 1.3;
   const near = (p) => Math.hypot(uv[0] - p[0], uv[1] - p[1]) <= hs;
-  if (near(rotKnob(sd))) return 'grab';
-  if (framePts(sd).some(near)) return 'nwse-resize';
+  if (selIds.size === 1 && near(rotKnob(sd))) return 'grab';
+  if (selIds.size === 1 && framePts(sd).some(near)) return 'nwse-resize';
   return insideFrame(sd, uv[0], uv[1]) ? 'move' : '';
 }
 
-// ------------------------------------------------------------------ import dialog
+// --- paint tools
+function paintTarget(view) {
+  const p = selected();
+  if (p && p.kind === 'paint' && p.view === view && !p.hidden) return p;
+  const n = project.decals.filter(d => d.kind === 'paint').length + 1;
+  const d = normalizeDecal({ id: newId(), kind: 'paint', name: `Paint ${n}`, view, u: 0, v: 0, width: 1, base_w: 1, base_h: 1,
+    rot: 0, mirror: false, style: 'inlay', depth: settings.default_depth, fill: true, floor: 0.6, strokes: [] });
+  project.decals.push(d);
+  select(d.id);
+  return d;
+}
+function paintDown(ev) {
+  setRay(ev);
+  const hit = hitMesh();
+  if (!hit) { status('Paint on the model.'); return; }
+  if (tool === 'bucket' || tool === 'eyedrop') return pickOrFill(hit);
+  let d, view;
+  if (tool === 'eraser') {
+    const hits = decalsAt(hit, x => x.kind === 'paint');
+    const p = selected();
+    d = hits.length ? hits[0].d : (p && p.kind === 'paint' ? p : null);
+    if (!d) { status('The eraser removes paint strokes — there are none here.', true); return; }
+    if (primaryId !== d.id) select(d.id);
+    view = d.view;
+  } else {
+    view = bestView(hit.normal);
+    const p = selected();
+    if (p && p.kind === 'paint' && !p.hidden) view = p.view;
+    d = paintTarget(view);
+  }
+  const [u, v] = uvOfPoint(view, hit.point);
+  if (d.strokes.length === 0) { d.u = u; d.v = v; d.width = 1; d.base_w = 1; d.base_h = 1; }
+  const sc = d.width / (d.base_w || 1);
+  const w = tool === 'pencil' ? 0.8 : brushSize;
+  const [lx, ly] = toLocal(d, u, v);
+  const st = { c: paintColor, w: w / sc, pts: [[lx / sc, ly / sc]], erase: tool === 'eraser' };
+  d.strokes.push(st);
+  painting = { d, st, sc };
+  canvas.setPointerCapture(ev.pointerId);
+  markView(view);
+}
+function paintMove(ev) {
+  const { d, st, sc } = painting;
+  setRay(ev);
+  const hit = hitMesh();
+  const uv = hit ? uvOfPoint(d.view, hit.point) : uvOnPlane(d.view);
+  if (!uv) return;
+  const [lx, ly] = toLocal(d, uv[0], uv[1]);
+  const p = [lx / sc, ly / sc], last = st.pts[st.pts.length - 1];
+  if (Math.hypot(p[0] - last[0], p[1] - last[1]) < st.w * 0.2) return;
+  st.pts.push(p);
+  markView(d.view);
+}
+function paintUp() {
+  const { d } = painting; painting = null;
+  recenterPaint(d);
+  ensureShapes(d).then(() => { markView(d.view); renderList(); renderProps(); }).catch(e => status(e.message, true));
+  markView(d.view); changed();
+}
+function recenterPaint(d) {   // keep the frame centered on the strokes (so move / resize handles fit)
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const st of d.strokes) if (!st.erase) for (const [x, y] of st.pts) {
+    x0 = Math.min(x0, x - st.w / 2); y0 = Math.min(y0, y - st.w / 2); x1 = Math.max(x1, x + st.w / 2); y1 = Math.max(y1, y + st.w / 2);
+  }
+  if (!isFinite(x0)) return;
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, sc = d.width / (d.base_w || 1), oldW = d.width;
+  for (const st of d.strokes) st.pts = st.pts.map(([x, y]) => [x - cx, y - cy]);
+  [d.u, d.v] = toUV(d, cx * sc, cy * sc);
+  d.base_w = Math.max(0.5, x1 - x0); d.base_h = Math.max(0.5, y1 - y0);
+  d.width = d.base_w * sc;
+  for (const f of d.fills) { f.x = (f.x * oldW - cx * sc) / d.width; f.y = (f.y * oldW - cy * sc) / d.width; }
+}
+function pickOrFill(hit) {
+  const hits = decalsAt(hit);
+  let found = null;
+  for (const h of hits) { const s = shapeAt(h.d, h.u, h.v); if (s) { found = { ...h, s }; break; } }
+  if (tool === 'eyedrop') {
+    const c = found ? found.s.color : baseColor();
+    if (!isSlot(c)) { status('That color isn\'t a loaded filament yet — pick a slot color instead.', true); return; }
+    paintColor = c; renderSwatches(); status('Picked ' + slotName(slotOf(c)) + '.');
+    setTool(prevPaintTool || 'brush');
+    return;
+  }
+  if (found) {
+    const d = found.d;
+    d.fills.push({ x: found.s.lx / d.width, y: found.s.ly / d.width, c: paintColor });
+    markView(d.view); changed(); renderList(); renderProps();
+    status(`Filled a shape of "${d.name}" with ${slots[slotOf(paintColor)][0]}.`);
+  } else if (paintColor.toUpperCase() !== baseColor().toUpperCase()) {
+    if (confirm(`Make the whole shell ${slots[slotOf(paintColor)][0]}?`)) { project.base_color = paintColor; renderSlots(); markAll(); changed(); }
+  }
+}
+let prevPaintTool = null;
+function setTool(t) {
+  if (t === 'eyedrop' && tool !== 'eyedrop') prevPaintTool = tool === 'select' ? 'brush' : tool;
+  tool = t;
+  [...document.querySelectorAll('#toolbar [data-tool]')].forEach(b => b.classList.toggle('on', b.dataset.tool === t));
+  controls.mouseButtons = t === 'select' ? ORBIT_SELECT : ORBIT_PAINT;
+  $('sizeRow').hidden = !(t === 'brush' || t === 'eraser');
+  for (const v of Object.keys(viewTex)) viewTex[v].dirty = true;
+  if (t !== 'select') status({ pencil: 'Pencil: drag on the model to draw thin lines.', brush: 'Brush: drag on the model to paint.',
+    bucket: 'Bucket: click a shape to recolor it (or the bare shell to change the shell color).', eraser: 'Eraser: drag over paint strokes.',
+    eyedrop: 'Pick: click a color on the model.' }[t] + ' Right-drag rotates the view.');
+}
+function renderSwatches() {
+  const box = $('swatches'); box.innerHTML = '';
+  if (!paintColor || !isSlot(paintColor)) paintColor = accentColor();
+  slots.forEach((s, i) => {
+    const b = document.createElement('button');
+    b.style.background = s[1]; b.title = slotName(i);
+    if (s[1].toUpperCase() === paintColor.toUpperCase()) b.className = 'on';
+    b.onclick = () => { paintColor = s[1]; renderSwatches(); if (tool === 'select' || tool === 'eyedrop') setTool('brush'); };
+    box.appendChild(b);
+  });
+}
+document.querySelectorAll('#toolbar [data-tool]').forEach(b => b.onclick = () => setTool(b.dataset.tool));
+$('brushSize').oninput = () => { brushSize = +$('brushSize').value; $('sizeVal').textContent = brushSize.toFixed(1) + ' mm'; };
+
+// ------------------------------------------------------------------ undo / redo
+let history = [], future = [], restoring = false;
+const snapshot = () => JSON.stringify({ decals: project.decals, base_color: project.base_color });
+function resetHistory() { history = [snapshot()]; future = []; }
+function recordHistory() {
+  if (restoring) return;
+  const s = snapshot();
+  if (history[history.length - 1] === s) return;
+  history.push(s); if (history.length > 100) history.shift();
+  future = [];
+}
+async function restore(s) {
+  restoring = true;
+  const o = JSON.parse(s);
+  project.decals = o.decals.map(normalizeDecal); project.base_color = o.base_color;
+  selIds = new Set([...selIds].filter(id => decalById(id)));
+  if (!decalById(primaryId)) primaryId = [...selIds][0] || null;
+  for (const d of project.decals) { await ensureView(d.view); await guarded(() => ensureShapes(d)); }
+  renderSlots(); markAll(); saveNow(); scheduleCheck();
+  restoring = false;
+}
+function undo() { if (history.length < 2) return status('Nothing to undo.'); future.push(history.pop()); restore(history[history.length - 1]); status('Undone.'); }
+function redo() { if (!future.length) return status('Nothing to redo.'); const s = future.pop(); history.push(s); restore(s); status('Redone.'); }
+$('undoBtn').onclick = undo; $('redoBtn').onclick = redo;
+
+// ------------------------------------------------------------------ import
 const MESH_EXT = ['stl', 'obj', '3mf', 'ply'];
-let imp = null;   // {file, asset info, drop: {view,u,v}|null, kind, finish, params, resolve}
 async function addFiles(files, ev) {
   for (const f of files) {
     const ext = f.name.split('.').pop().toLowerCase();
@@ -458,17 +726,12 @@ async function addFiles(files, ev) {
     }, 'Add ' + f.name);
   }
 }
-function dropPoint(ev) {
-  setRay(ev); const hit = hitMesh();
-  if (!hit) return null;
-  const view = bestView(hit.normal);
-  return { view, point: hit.point };
-}
+function dropPoint(ev) { setRay(ev); const hit = hitMesh(); return hit ? { view: bestView(hit.normal), point: hit.point } : null; }
 function askShellOrDesign(name) {
   return new Promise((resolve) => {
+    const dlg = $('importDlg');
     $('impTitle').textContent = name;
     $('impAsk').hidden = false; $('impMain').hidden = true;
-    const dlg = $('importDlg');
     const done = (v) => { $('impAsShell').onclick = $('impAsDesign').onclick = dlg.oncancel = null; $('impAsk').hidden = true; $('impMain').hidden = false; dlg.close(); resolve(v); };
     $('impAsShell').onclick = () => done('shell');
     $('impAsDesign').onclick = () => done('design');
@@ -476,57 +739,87 @@ function askShellOrDesign(name) {
     if (!dlg.open) dlg.showModal();
   });
 }
+function fileColors(a) {
+  if (a.kind === 'image') return (a.detected && a.detected.colors) || [];
+  return [...new Set((a.file_colors || []).map(c => c.toUpperCase()))];
+}
+const isColored = (a) => { const fc = fileColors(a); return a.kind === 'image' ? fc.length > 1 : (fc.length > 1 || fc.some(c => !isSlot(c))); };
 async function runImport(a, drop) {
-  const st = settings;
   const isImg = a.kind === 'image', isMesh = a.kind === 'mesh';
-  const params = isImg ? { colors: 1, color: accentColor(), remove_bg: true, threshold: 128, invert: false, smooth: 0.3 }
-    : isMesh ? { color: accentColor() } : {};
-  let finish = st.default_finish || 'inlay';
-  let depth = finish === 'raised' && isMesh ? clampDepth(a.thickness_mm) : (finish.startsWith('engrave') ? 0.8 : st.default_depth);
-  let relief = true;
-  if (st.ask_finish || isImg) {
-    const r = await importDialog(a, params, finish, depth);
+  const fc = fileColors(a);
+  const det = a.detected || { count: 1, colors: [] };
+  const params = isImg ? { colors: Math.max(2, Math.min(6, det.count || 2)), color: det.colors[0] ? snap(det.colors[0]) : accentColor(), remove_bg: true, threshold: 128, invert: false, smooth: 0.3 }
+    : { color: fc.length === 1 ? snap(fc[0]) : accentColor() };
+  let colorMode = isImg ? (det.count > 1 ? 'match' : 'one') : (fc.length > 1 ? 'match' : (isMesh && !fc.length ? 'one' : 'match'));
+  let finish = settings.default_finish || 'inlay';
+  let depth = finish === 'raised' && isMesh ? clampDepth(a.thickness_mm) : (finish.startsWith('engrave') ? 0.8 : settings.default_depth);
+  let relief = true, traced = null;
+  if (settings.ask_finish || isImg || isColored(a)) {
+    const r = await importDialog(a, params, finish, depth, colorMode);
     if (!r) return;
-    ({ finish, depth, relief } = r);
-    if (r.traced) { a = { ...a, kind: 'svg', asset: r.traced, name: a.name.replace(/\.[^.]+$/, '') + ' (traced)' }; }
+    ({ finish, depth, relief, colorMode, traced } = r);
   }
-  await placeDecal(a, params, finish, depth, relief, drop);
+  if (traced) a = { ...a, kind: 'svg', asset: traced, name: a.name.replace(/\.[^.]+$/, '') + ' (traced)' };
+  await placeDecal(a, params, finish, depth, relief, drop, colorMode);
 }
 const clampDepth = (t) => Math.max(0.4, Math.min(3, Math.round((t || 1) * 10) / 10));
-function importDialog(a, params, finish, depth) {
+function importDialog(a, params, finish, depth, colorMode) {
   return new Promise((resolve) => {
     const dlg = $('importDlg');
     const isImg = a.kind === 'image', isMesh = a.kind === 'mesh';
+    const fc = fileColors(a);
     $('impTitle').textContent = a.name;
     $('impAsk').hidden = true; $('impMain').hidden = false;
     $('impTrace').hidden = !isImg; $('impSaveSvg').hidden = !isImg;
     $('impOrigFig').hidden = !isImg;
     $('impReliefRow').hidden = true;
     $('impMeshInfo').textContent = isMesh ? `3D design, ${a.thickness_mm} mm thick. Flatten it to its outline (flat color or engraved), or raise it out of the shell.` : '';
-    $('impSvgCap').textContent = isImg ? 'Traced to SVG (what gets printed)' : (isMesh ? 'Outline' : 'Design');
+    $('impSvgCap').textContent = isImg ? 'Traced to SVG (what gets printed)' : (isMesh ? 'Outline (top view)' : 'Design');
     $('impRemember').checked = !settings.ask_finish;
+    const hasColorChoice = isImg || fc.length > 0;
+    $('impColors').hidden = !hasColorChoice && !isMesh;
+    $('impDetected').innerHTML = fc.length ? `— found ${fc.length} color${fc.length > 1 ? 's' : ''}: ${fc.slice(0, 8).map(swatch).join('')}` : (isMesh ? '— no colors in this file' : '');
+    [...$('impColorMode').children].forEach(b => b.hidden = isMesh && !fc.length && b.dataset.cm !== 'one');
+    slotOptions($('impOneColor'), params.color);
     if (isImg) {
       $('impOrig').src = a.url;
-      const ts = $('tColor'); ts.innerHTML = '';
-      slots.forEach((s, i) => { const o = document.createElement('option'); o.value = s[1]; o.textContent = slotName(i); ts.appendChild(o); });
-      ts.value = params.color;
-      $('tColors').value = params.colors; $('tRemoveBg').checked = params.remove_bg; $('tInvert').checked = params.invert;
+      $('tColors').value = String(Math.max(2, Math.min(6, params.colors)));
+      $('tRemoveBg').checked = params.remove_bg; $('tInvert').checked = params.invert;
       $('tThreshold').value = params.threshold; $('tSmooth').value = params.smooth;
     }
-    let traced = null, tTimer = null;
-    const retrace = () => {
-      clearTimeout(tTimer);
-      tTimer = setTimeout(async () => {
-        params.colors = +$('tColors').value; params.color = $('tColor').value; params.remove_bg = $('tRemoveBg').checked;
-        params.invert = $('tInvert').checked; params.threshold = +$('tThreshold').value; params.smooth = +$('tSmooth').value;
-        $('tColorRow').hidden = params.colors !== 1;
-        try { const r = await api('/api/trace', { asset: a.asset, params }); traced = null; $('impSvg').innerHTML = r.svg; }
-        catch (e) { $('impSvg').innerHTML = `<div class="warn">${esc(e.message)}</div>`; }
-      }, 180);
+    let pTimer = null;
+    const refresh = () => {
+      clearTimeout(pTimer);
+      pTimer = setTimeout(async () => {
+        params.color = $('impOneColor').value;
+        try {
+          if (isImg) {
+            params.remove_bg = $('tRemoveBg').checked; params.invert = $('tInvert').checked;
+            params.threshold = +$('tThreshold').value; params.smooth = +$('tSmooth').value;
+            const n = colorMode === 'one' ? 1 : +$('tColors').value;
+            const r = await api('/api/trace', { asset: a.asset, params: { ...params, colors: n, mode: colorMode } });
+            $('impSvg').innerHTML = r.svg;
+          } else {
+            const r = await api('/api/preview_svg', { kind: a.kind, asset: a.asset, mode: colorMode, params });
+            $('impSvg').innerHTML = r.svg;
+          }
+        } catch (e) { $('impSvg').innerHTML = `<div class="warn">${esc(e.message)}</div>`; }
+      }, 160);
     };
-    if (isImg) { retrace(); ['tColors', 'tColor', 'tRemoveBg', 'tInvert', 'tThreshold', 'tSmooth'].forEach(id => $(id).oninput = $(id).onchange = retrace); }
-    else if (isMesh) $('impSvg').innerHTML = a.preview;
-    else fetch(a.url).then(r => r.text()).then(t => { $('impSvg').innerHTML = t; });
+    const setMode = (m) => {
+      colorMode = m;
+      [...$('impColorMode').children].forEach(b => b.classList.toggle('on', b.dataset.cm === m));
+      $('impOneRow').hidden = m !== 'one';
+      $('tColorsRow').hidden = !isImg || m === 'one';
+      $('impCmHelp').textContent = { one: 'Everything prints in the color you pick.',
+        match: 'Each color becomes the closest filament you have loaded.',
+        keep: 'Keeps the file\'s own colors. Colors that aren\'t loaded filaments show a pink outline — paint them with the bucket before exporting.' }[m];
+      refresh();
+    };
+    [...$('impColorMode').children].forEach(b => b.onclick = () => setMode(b.dataset.cm));
+    $('impOneColor').onchange = refresh;
+    if (isImg) ['tColors', 'tRemoveBg', 'tInvert', 'tThreshold', 'tSmooth'].forEach(id => $(id).oninput = $(id).onchange = refresh);
+    setMode(colorMode);
     const setFinish = (f) => {
       finish = f;
       [...$('impFinish').children].forEach(b => b.classList.toggle('on', b.dataset.f === f));
@@ -542,12 +835,17 @@ function importDialog(a, params, finish, depth) {
     setFinish(finish);
     const finishUp = async (ok) => {
       if (!ok) { dlg.oncancel = null; dlg.close(); return resolve(null); }
-      const res = { finish, depth: Math.max(0.2, Math.min(3, +$('impDepth').value || 0.6)), relief: $('impRelief').checked };
+      const res = { finish, depth: Math.max(0.2, Math.min(3, +$('impDepth').value || 0.6)), relief: $('impRelief').checked, colorMode, traced: null };
+      params.color = $('impOneColor').value;
       if (isImg) {
-        try { const r = await api('/api/trace', { asset: a.asset, params, save: true }); res.traced = r.asset; }
-        catch (e) { status(e.message, true); return; }
+        try {
+          const n = colorMode === 'one' ? 1 : +$('tColors').value;
+          const r = await api('/api/trace', { asset: a.asset, params: { ...params, colors: n, mode: colorMode }, save: true });
+          res.traced = r.asset;
+          res.colorMode = colorMode === 'keep' ? 'keep' : 'match';
+        } catch (e) { status(e.message, true); return; }
       }
-      if ($('impRemember').checked !== !settings.ask_finish || $('impRemember').checked) {
+      if ($('impRemember').checked || !settings.ask_finish) {
         settings.ask_finish = !$('impRemember').checked; settings.default_finish = finish; $('askFinish').checked = settings.ask_finish; saveSettings();
       }
       dlg.oncancel = null; dlg.close(); resolve(res);
@@ -556,37 +854,41 @@ function importDialog(a, params, finish, depth) {
     $('impOk').onclick = () => finishUp(true);
     $('impCancel').onclick = () => finishUp(false);
     $('impSaveSvg').onclick = () => guarded(async () => {
-      const r = await api('/api/trace', { asset: a.asset, params, save: true });
-      const s = await api('/api/save_svg', { asset: r.asset, name: a.name.replace(/\.[^.]+$/, '') });
-      status('Saved ' + s.saved);
+      const path = await pickSavePath('svg', stem(a.name) + '.svg'); if (!path) return;
+      const n = colorMode === 'one' ? 1 : +$('tColors').value;
+      const r = await api('/api/trace', { asset: a.asset, params: { ...params, colors: n, mode: colorMode }, save: true });
+      const s = await api('/api/save_svg', { asset: r.asset, path });
+      settings.last_svg = s.saved; saveSettings(); status('Saved ' + s.saved);
     });
     if (!dlg.open) dlg.showModal();
   });
 }
-async function placeDecal(a, params, finish, depth, relief, drop) {
+async function placeDecal(a, params, finish, depth, relief, drop, colorMode) {
   let view = 'top', u = null, v = null;
   if (drop) { view = drop.view; await ensureView(view); [u, v] = uvOfPoint(view, drop.point); }
   const info = await ensureView(view);
   if (u === null) { u = (info.bounds[0] + info.bounds[2]) / 2; v = (info.bounds[1] + info.bounds[3]) / 2; }
   const span = Math.min(info.bounds[2] - info.bounds[0], info.bounds[3] - info.bounds[1]);
   const style = finish === 'engrave_fill' ? 'engrave' : finish;
-  const d = { id: newId(), kind: a.kind, asset: a.asset, name: a.name, view, u, v,
+  const d = normalizeDecal({ id: newId(), kind: a.kind, asset: a.asset, name: a.name, view, u, v,
     width: Math.round(Math.min(40, span * 0.35)), rot: 0, mirror: false, style, depth,
-    fill: finish === 'engrave_fill', floor: Math.max(0.4, settings.default_depth), colors: {}, relief, params };
+    fill: finish === 'engrave_fill', floor: Math.max(0.4, settings.default_depth), relief,
+    params: a.kind === 'svg' || a.kind === 'mesh' ? { color: params.color } : params, color_mode: colorMode || 'match' });
   await ensureShapes(d);
   project.decals.push(d);
-  select(d.id); changed(); status(`Added ${a.name}.`);
+  select(d.id); changed();
+  const bad = needsPaint(d);
+  status(bad.length ? `Added ${a.name}. ${bad.length} color(s) aren't loaded filaments — use the bucket (or the Colors list) to repaint them.` : `Added ${a.name}.`);
 }
 async function addText() {
   if (!hasModel) { status('Import a shell first.', true); return; }
   await guarded(async () => {
     const info = await ensureView('top');
     const style = settings.default_finish === 'engrave_fill' ? 'engrave' : (settings.default_finish || 'inlay');
-    const d = { id: newId(), kind: 'text', name: 'Text', view: 'top',
+    const d = normalizeDecal({ id: newId(), kind: 'text', name: 'Text', view: 'top',
       u: (info.bounds[0] + info.bounds[2]) / 2, v: (info.bounds[1] + info.bounds[3]) / 2,
       width: 30, rot: 0, mirror: false, style, depth: style === 'engrave' ? 0.8 : settings.default_depth,
-      fill: settings.default_finish === 'engrave_fill', floor: 0.6, colors: {},
-      params: { text: 'TEXT', color: accentColor(), font: 'arialbd.ttf' } };
+      fill: settings.default_finish === 'engrave_fill', floor: 0.6, params: { text: 'TEXT', color: accentColor(), font: 'arialbd.ttf' } });
     await ensureShapes(d);
     project.decals.push(d); select(d.id); changed();
     $('pText').focus(); $('pText').select();
@@ -606,22 +908,30 @@ $('addTextBtn').onclick = addText;
 
 // ------------------------------------------------------------------ selection, list, props
 function select(id) {
-  const prev = selected(); selId = id;
-  if (prev) markView(prev.view);
-  const d = selected(); if (d) markView(d.view);
+  for (const d of selectedAll()) markView(d.view);
+  selIds = new Set(id ? [id] : []); primaryId = id || null;
+  for (const d of selectedAll()) markView(d.view);
   renderList(); renderProps();
 }
-const finishName = (d) => ({ inlay: 'flat', raised: 'raised', engrave: d.fill ? 'engraved+color' : 'engraved' }[d.style]);
+function toggleSelect(id) {
+  if (selIds.has(id)) { selIds.delete(id); if (primaryId === id) primaryId = [...selIds].pop() || null; }
+  else { selIds.add(id); primaryId = id; }
+  for (const v of Object.keys(viewTex)) viewTex[v].dirty = true;
+  renderList(); renderProps();
+}
+function selectAll() { selIds = new Set(project.decals.filter(d => !d.hidden).map(d => d.id)); primaryId = [...selIds].pop() || null; for (const v of Object.keys(viewTex)) viewTex[v].dirty = true; renderList(); renderProps(); }
+const finishName = (d) => ({ inlay: 'flat', raised: 'raised', engrave: d.fill ? 'engraved+color' : 'engraved', through: 'through' }[d.style]);
 function renderList() {
   const ul = $('decalList'); ul.innerHTML = '';
   project.decals.forEach((d, i) => {
     const li = document.createElement('li');
-    li.className = (d.id === selId ? 'sel ' : '') + (d.hidden ? 'hidden' : '');
+    li.className = (selIds.has(d.id) ? 'sel ' : '') + (d.hidden ? 'hidden' : '');
     const s = getShapes(d);
-    const c = d.style === 'engrave' && !d.fill ? shade(baseColor(), 0.55) : (s && s.layers[0] ? layerColor(d, s.layers[0].color) : '#888');
+    const c = d.style === 'engrave' && !d.fill ? shade(baseColor(), 0.55) : (s && s.layers[0] ? finalColors(d, s)[0][0] : (d.kind === 'paint' && d.strokes[0] ? snap(d.strokes[0].c) : '#888'));
     const ov = (checks[d.id] || {}).overlap_mm2 || 0;
-    const badge = ov > 0.05 ? (settings.hole_mode === 'warn' ? '<span class="badge" title="Crosses a hole">⚠ hole</span>'
+    let badge = ov > 0.05 ? (settings.hole_mode === 'warn' ? '<span class="badge" title="Crosses a hole">⚠ hole</span>'
       : '<span class="badge cut" title="The part over holes is left blank">✂ holes</span>') : '';
+    if (needsPaint(d).length) badge += '<span class="badge paint" title="Has colors that aren\'t loaded filaments - repaint them">🎨 repaint</span>';
     li.innerHTML = `<span class="sw" style="background:${c}"></span><span class="nm" title="${esc(d.name)}">${esc(d.name)} <span class="muted small">· ${finishName(d)}</span></span>${badge}
       <button class="mini" data-a="up" title="Move under">▲</button><button class="mini" data-a="down" title="Move on top">▼</button>
       <button class="mini" data-a="hide" title="Hide / show">${d.hidden ? '◌' : '●'}</button>`;
@@ -630,6 +940,7 @@ function renderList() {
       if (a === 'up' && i > 0) { [project.decals[i - 1], project.decals[i]] = [project.decals[i], project.decals[i - 1]]; changed(); markView(d.view); }
       else if (a === 'down' && i < project.decals.length - 1) { [project.decals[i + 1], project.decals[i]] = [project.decals[i], project.decals[i + 1]]; changed(); markView(d.view); }
       else if (a === 'hide') { d.hidden = !d.hidden; changed(); markView(d.view); }
+      else if (e.shiftKey || e.ctrlKey || e.metaKey) toggleSelect(d.id);
       else select(d.id);
       renderList();
     };
@@ -639,27 +950,36 @@ function renderList() {
 }
 function renderProps() {
   const d = selected();
+  const many = selIds.size > 1;
   $('noSel').hidden = !!d; $('props').hidden = !d;
   if (!d) return;
-  $('propTitle').textContent = d.name;
-  $('textField').hidden = d.kind !== 'text';
+  $('propTitle').textContent = many ? `${selIds.size} designs selected` : d.name;
+  $('groupInfo').hidden = !many;
+  $('groupInfo').textContent = many ? 'Changes below apply to all of them. Drag any of them to move them together. Shift/Ctrl+click to add or remove.' : '';
+  $('singleOnly').hidden = many;
+  $('textField').hidden = many || d.kind !== 'text';
   if (d.kind === 'text') $('pText').value = d.params.text;
   $('pView').value = d.view;
   $('pMirror').checked = !!d.mirror;
-  [...$('pStyle').children].forEach(b => b.classList.toggle('on', b.dataset.style === d.style));
+  [...$('pStyle').children].forEach(b => b.classList.toggle('on', selectedAll().every(x => x.style === b.dataset.style)));
   $('pDepth').value = d.depth;
-  $('depthLbl').textContent = { inlay: 'Color depth', raised: 'Height', engrave: 'Engrave depth' }[d.style];
+  $('depthLbl').textContent = { inlay: 'Color depth', raised: 'Height', engrave: 'Engrave depth' }[d.style] || 'Depth';
   const colorMM = d.style === 'inlay' ? d.depth : (d.style === 'engrave' && d.fill ? d.floor : (d.style === 'raised' ? d.depth : 0));
   $('pLayers').textContent = colorMM ? `Color is ${colorMM.toFixed(1)} mm thick = ${layersOf(colorMM)} printed layers at ${settings.layer_height} mm.` : 'Plain engraving - no extra color.';
   $('engraveOpts').hidden = d.style !== 'engrave';
   $('pFill').checked = !!d.fill; $('pFloor').value = d.floor; $('floorField').hidden = !d.fill;
-  $('reliefField').hidden = !(d.kind === 'mesh' && d.style === 'raised'); $('pRelief').checked = d.relief !== false;
-  $('saveSvgBtn').hidden = d.kind !== 'svg';
+  $('reliefField').hidden = many || !(d.kind === 'mesh' && d.style === 'raised'); $('pRelief').checked = d.relief !== false;
+  const s = getShapes(d);
+  const nParts = s ? s.layers.reduce((n, L) => n + L.polys.length, 0) : 0;
+  $('splitBtn').hidden = many || nParts < 2;
+  $('saveSvgBtn').hidden = many || d.kind !== 'svg';
   const sunk = d.style === 'inlay' ? d.depth : (d.style === 'engrave' ? d.depth + (d.fill ? d.floor : 0) : 0);
   $('thickWarn').textContent = sunk > 1.8 ? `This goes ${sunk.toFixed(1)} mm into the shell. Controller shells are often only ~2.5 mm thick — check it in X-ray.` : '';
-  renderPropsValues(); renderColors(d);
+  renderPropsValues(); renderColors();
+  const bad = [...new Set(selectedAll().flatMap(needsPaint))];
+  $('pNeedPaint').innerHTML = bad.length ? `🎨 Not loaded filaments: ${bad.map(swatch).join('')} — repaint with the bucket or a slot above before exporting.` : '';
   const ov = (checks[d.id] || {}).overlap_mm2 || 0;
-  $('pWarn').textContent = ov > 0.05 ? (settings.hole_mode === 'warn'
+  $('pWarn').textContent = !many && ov > 0.05 ? (settings.hole_mode === 'warn'
     ? `⚠ ${ov.toFixed(1)} mm² of this design is over a hole${settings.rim_mode === 'around' ? ' or raised rim' : ''} (or the ${settings.clearance} mm gap).`
     : `✂ ${ov.toFixed(1)} mm² over holes${settings.rim_mode === 'around' ? '/rims' : ''} is left blank; the design continues around them.`) : '';
 }
@@ -668,27 +988,63 @@ function renderPropsValues() {
   if (document.activeElement !== $('pWidth')) $('pWidth').value = d.width.toFixed(1);
   if (document.activeElement !== $('pRot')) $('pRot').value = Math.round(d.rot);
 }
-function renderColors(d) {
+function renderColors() {
   const box = $('pColors'); box.innerHTML = '';
+  const d = selected(); if (!d) return;
+  if (selIds.size > 1) {   // paint all selected with one filament
+    const row = document.createElement('div'); row.className = 'colorRow';
+    const sel = document.createElement('select');
+    sel.innerHTML = '<option value="">Paint all selected with…</option>';
+    slots.forEach((s, i) => { const o = document.createElement('option'); o.value = s[1]; o.textContent = slotName(i); sel.appendChild(o); });
+    sel.onchange = () => { if (!sel.value) return; for (const x of selectedAll()) paintWhole(x, sel.value); changed(); markAll(); };
+    row.appendChild(sel); box.appendChild(row); return;
+  }
   const s = getShapes(d); if (!s) return;
   if (d.style === 'engrave' && !d.fill) { box.innerHTML = '<div class="muted small">Plain engraving — the recess stays the shell color.</div>'; return; }
-  s.layers.forEach((L, li) => {
+  const cols = finalColors(d, s);
+  const used = [...new Set(cols.flat())];
+  used.forEach((cur) => {
     const row = document.createElement('div'); row.className = 'colorRow';
-    const cur = layerColor(d, L.color);
     const sel = document.createElement('select');
-    slots.forEach((sl, i) => { const o = document.createElement('option'); o.value = sl[1]; o.textContent = slotName(i); if (sl[1].toUpperCase() === cur.toUpperCase()) o.selected = true; sel.appendChild(o); });
-    sel.onchange = () => { d.colors = d.colors || {}; d.colors[L.color.toUpperCase()] = sel.value; changed(); markView(d.view); renderColors(d); renderList(); };
-    row.innerHTML = `<span class="sw" style="background:${cur}"></span>` + (s.layers.length > 1 ? `<span class="muted small">part ${li + 1}</span>` : '');
+    slotOptions(sel, isSlot(cur) ? cur : null);
+    if (!isSlot(cur)) { const o = document.createElement('option'); o.value = ''; o.textContent = `${cur} (not loaded — pick a slot)`; o.selected = true; sel.prepend(o); }
+    sel.onchange = () => { if (!sel.value) return; recolorAll(d, cur, sel.value); changed(); markView(d.view); renderColors(); renderList(); renderProps(); };
+    row.innerHTML = swatch(cur) + (used.length > 1 ? `<span class="muted small">${s.layers.length > 1 || used.length > 1 ? 'color' : ''}</span>` : '');
     row.appendChild(sel); box.appendChild(row);
   });
 }
-function bindNum(id, fn) { $(id).addEventListener('input', () => { const d = selected(); const v = parseFloat($(id).value); if (!d || !isFinite(v)) return; fn(d, v); markView(d.view); changed(); }); }
+function recolorAll(d, from, to) {   // every shape currently showing `from` becomes `to`
+  const s = getShapes(d); if (!s) return;
+  const cols = finalColors(d, s);
+  s.layers.forEach((L, li) => { if (cols[li].every(c => c.toUpperCase() === from.toUpperCase())) d.colors[L.color.toUpperCase()] = to; });
+  d.fills = (d.fills || []).map(f => (snap(f.c).toUpperCase() === from.toUpperCase() ? { ...f, c: to } : f));
+  const cols2 = finalColors(d, s);   // shapes still showing `from` (mixed layers): fill them individually
+  s.layers.forEach((L, li) => L.polys.forEach((poly, pi) => {
+    if (cols2[li][pi].toUpperCase() === from.toUpperCase()) {
+      const [x, y] = interiorPoint(poly);
+      d.fills.push({ x: x / REF_W, y: y / REF_W, c: to });
+    }
+  }));
+}
+function paintWhole(d, to) { const s = getShapes(d); d.fills = []; if (s) s.layers.forEach(L => { d.colors[L.color.toUpperCase()] = to; }); if (d.kind === 'paint') d.strokes.forEach(st => { st.c = to; }); }
+function interiorPoint(poly) {   // a point inside a polygon (not in a hole)
+  const xs = poly.o.map(p => p[0]), ys = poly.o.map(p => p[1]);
+  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  for (let n = 3; n < 40; n += 2) for (let i = 1; i < n; i++) for (let j = 1; j < n; j++) {
+    const x = x0 + (x1 - x0) * i / n, y = y0 + (y1 - y0) * j / n;
+    if (polyContains(poly, x, y)) return [x, y];
+  }
+  return [(x0 + x1) / 2, (y0 + y1) / 2];
+}
+function forSel(fn) { for (const d of selectedAll()) { fn(d); markView(d.view); } changed(); }
+function bindNum(id, fn, all) { $(id).addEventListener('input', () => { const v = parseFloat($(id).value); if (!isFinite(v)) return; if (all) forSel(d => fn(d, v)); else { const d = selected(); if (!d) return; fn(d, v); markView(d.view); changed(); } }); }
 bindNum('pWidth', (d, v) => { d.width = Math.max(2, Math.min(400, v)); });
 bindNum('pRot', (d, v) => { d.rot = v; });
-bindNum('pDepth', (d, v) => { d.depth = Math.max(0.2, Math.min(3, v)); renderProps(); });
-bindNum('pFloor', (d, v) => { d.floor = Math.max(0.2, Math.min(2, v)); renderProps(); });
+bindNum('pDepth', (d, v) => { d.depth = Math.max(0.2, Math.min(3, v)); }, true);
+bindNum('pFloor', (d, v) => { d.floor = Math.max(0.2, Math.min(2, v)); }, true);
+$('pDepth').addEventListener('change', renderProps); $('pFloor').addEventListener('change', renderProps);
 $('pMirror').onchange = () => { const d = selected(); d.mirror = $('pMirror').checked; markView(d.view); changed(); };
-$('pFill').onchange = () => { const d = selected(); d.fill = $('pFill').checked; markView(d.view); changed(); renderProps(); renderList(); };
+$('pFill').onchange = () => { forSel(d => { d.fill = $('pFill').checked; }); renderProps(); renderList(); };
 $('pRelief').onchange = () => { const d = selected(); d.relief = $('pRelief').checked; changed(); };
 $('pView').onchange = async () => {
   const d = selected(); const old = d.view; d.view = $('pView').value;
@@ -696,47 +1052,75 @@ $('pView').onchange = async () => {
   markView(old); markView(d.view); changed(); setCamera(d.view);
 };
 [...$('pStyle').children].forEach(b => b.onclick = () => {
-  const d = selected(); if (!d) return;
-  const was = d.style; d.style = b.dataset.style;
-  if (was !== d.style) d.depth = d.style === 'engrave' ? 0.8 : settings.default_depth;
-  markView(d.view); changed(); renderProps(); renderList();
+  forSel(d => { const was = d.style; d.style = b.dataset.style; if (was !== d.style) d.depth = d.style === 'engrave' ? 0.8 : settings.default_depth; });
+  renderProps(); renderList();
 });
 let textTimer = null;
 $('pText').addEventListener('input', () => {
   const d = selected(); if (!d) return;
   clearTimeout(textTimer);
-  textTimer = setTimeout(() => regenShapes(d, () => { d.params.text = $('pText').value || ' '; d.name = d.params.text.slice(0, 24); }), 250);
+  textTimer = setTimeout(async () => {
+    d.params.text = $('pText').value || ' '; d.name = d.params.text.slice(0, 24);
+    await guarded(async () => { await ensureShapes(d); markView(d.view); changed(); renderProps(); renderList(); }, 'Update text');
+  }, 250);
 });
-async function regenShapes(d, mutate) { mutate(); await guarded(async () => { await ensureShapes(d); markView(d.view); changed(); renderProps(); renderList(); }, 'Update design'); }
 $('delBtn').onclick = deleteSel;
 $('dupBtn').onclick = duplicateSel;
-$('saveSvgBtn').onclick = () => { const d = selected(); if (d && d.asset) guarded(async () => { const r = await api('/api/save_svg', { asset: d.asset, name: d.name }); status('Saved ' + r.saved); }); };
-function deleteSel() { const d = selected(); if (!d) return; project.decals = project.decals.filter(x => x.id !== d.id); selId = null; markView(d.view); changed(); renderList(); renderProps(); }
+$('splitBtn').onclick = () => { const d = selected(); if (!d) return; guarded(async () => {
+  const r = await api('/api/split', { decal: d });
+  const parts = r.decals.map(normalizeDecal);
+  for (const p of parts) await ensureShapes(p);
+  const i = project.decals.indexOf(d);
+  project.decals.splice(i, 1, ...parts);
+  selIds = new Set(parts.map(p => p.id)); primaryId = parts[0].id;
+  markAll(); changed();
+  status(`Split into ${parts.length} parts — click one to move, resize or paint it on its own (all are selected now).`);
+}, 'Split'); };
+$('saveSvgBtn').onclick = () => { const d = selected(); if (d && d.asset) guarded(async () => {
+  const path = await pickSavePath('svg', stem(d.name) + '.svg'); if (!path) return;
+  const r = await api('/api/save_svg', { asset: d.asset, path }); settings.last_svg = r.saved; saveSettings(); status('Saved ' + r.saved);
+}); };
+function deleteSel() {
+  if (!selIds.size) return;
+  for (const d of selectedAll()) markView(d.view);
+  project.decals = project.decals.filter(x => !selIds.has(x.id)); selIds = new Set(); primaryId = null;
+  changed(); renderList(); renderProps();
+}
 function duplicateSel() {
-  const d = selected(); if (!d) return;
-  const c = JSON.parse(JSON.stringify(d)); c.id = newId(); c.u += 5; c.v -= 5;
-  project.decals.splice(project.decals.indexOf(d) + 1, 0, c); select(c.id); markView(c.view); changed();
+  const copies = selectedAll().map(d => { const c = JSON.parse(JSON.stringify(d)); c.id = newId(); c.u += 5; c.v -= 5; return c; });
+  project.decals.push(...copies);
+  selIds = new Set(copies.map(c => c.id)); primaryId = copies.length ? copies[copies.length - 1].id : null;
+  for (const c of copies) { lastShapes[c.id] = getShapes(decalById(c.id)) ; markView(c.view); }
+  changed(); renderList(); renderProps();
 }
 window.addEventListener('keydown', (e) => {
   if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName) || document.querySelector('dialog[open]')) return;
-  if ((e.key === 'x' || e.key === 'X') && !e.ctrlKey) { toggleXray(); return; }
-  const d = selected(); if (!d) return;
+  const ctrl = e.ctrlKey || e.metaKey;
+  if (ctrl && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+  if (ctrl && (e.key === 'y' || e.key === 'Y')) { e.preventDefault(); redo(); return; }
+  if (ctrl && (e.key === 'a' || e.key === 'A')) { e.preventDefault(); selectAll(); return; }
+  if (!ctrl) {
+    const t = { v: 'select', p: 'pencil', b: 'brush', g: 'bucket', e: 'eraser', i: 'eyedrop' }[e.key.toLowerCase()];
+    if (t && hasModel) { setTool(t); return; }
+    if (e.key === 'x' || e.key === 'X') { toggleXray(); return; }
+  }
+  const all = selectedAll(); if (!all.length) return;
   const step = e.shiftKey ? 5 : 0.5;
   let hit = true;
   switch (e.key) {
     case 'Delete': case 'Backspace': deleteSel(); return;
     case 'Escape': select(null); return;
-    case 'ArrowLeft': d.u -= step; break;
-    case 'ArrowRight': d.u += step; break;
-    case 'ArrowUp': d.v += step; break;
-    case 'ArrowDown': d.v -= step; break;
-    case 'r': case 'R': d.rot = ((d.rot + (e.shiftKey ? -15 : 15)) % 360 + 540) % 360 - 180; break;
-    case '+': case '=': d.width = Math.min(400, d.width * 1.05); break;
-    case '-': case '_': d.width = Math.max(2, d.width / 1.05); break;
-    case 'd': case 'D': if (e.ctrlKey || e.metaKey) { e.preventDefault(); duplicateSel(); return; } hit = false; break;
+    case 'ArrowLeft': all.forEach(d => d.u -= step); break;
+    case 'ArrowRight': all.forEach(d => d.u += step); break;
+    case 'ArrowUp': all.forEach(d => d.v += step); break;
+    case 'ArrowDown': all.forEach(d => d.v -= step); break;
+    case 'r': case 'R': all.forEach(d => { d.rot = ((d.rot + (e.shiftKey ? -15 : 15)) % 360 + 540) % 360 - 180; }); break;
+    case '+': case '=': all.forEach(d => { d.width = Math.min(400, d.width * 1.05); }); break;
+    case '-': case '_': all.forEach(d => { d.width = Math.max(2, d.width / 1.05); }); break;
+    case 'd': case 'D': if (ctrl) { e.preventDefault(); duplicateSel(); return; } hit = false; break;
     default: hit = false;
   }
-  if (hit) { e.preventDefault(); markView(d.view); renderPropsValues(); changed(); }
+  if (hit) { e.preventDefault(); all.forEach(d => markView(d.view)); renderPropsValues(); changed(); }
 });
 
 // ------------------------------------------------------------------ x-ray
@@ -778,7 +1162,7 @@ async function refreshXray() {
       const m = new THREE.Mesh(g, mat);
       m.renderOrder = isShell ? 2 : 1;
       xrayGroup.add(m);
-      legend.push(`<div><span class="sw" style="background:${p.color}"></span>${esc(p.name)}${isShell ? ' (see-through)' : ''}</div>`);
+      legend.push(`<div>${swatch(p.color)}${esc(p.name)}${isShell ? ' (see-through)' : ''}</div>`);
     }
     if (mesh) mesh.visible = false;
     $('xrayLegend').innerHTML = '<b>X-ray</b> — real printed parts<br>' + legend.join('') + (head.notes.length ? `<div class="warn">${head.notes.map(esc).join('\n')}</div>` : '');
@@ -800,36 +1184,33 @@ function renderSlots() {
     box.appendChild(row);
   });
   $('addSlot').disabled = slots.length >= MAX_SLOTS;
-  $('printer').value = settings.printer || 'bambu';
-  const bc = $('baseColor'); bc.innerHTML = '';
-  slots.forEach((s, i) => { const o = document.createElement('option'); o.value = s[1]; o.textContent = slotName(i); bc.appendChild(o); });
+  $('printer').value = settings.printer || 'anycubic';
+  const bc = $('baseColor');
   if (!project.base_color || !slots.some(s => s[1].toUpperCase() === project.base_color.toUpperCase())) project.base_color = slots[slots.length - 1][1];
-  bc.value = project.base_color;
+  slotOptions(bc, project.base_color);
+  renderSwatches();
 }
-function readSlotRows() {   // keep unsaved edits when adding/removing rows
-  const rows = [...$('slots').children];
-  slots = rows.map(r => [r.querySelector('input:not([type=color])').value.trim() || 'color', r.querySelector('input[type=color]').value.toUpperCase()]);
+function readSlotRows() {
+  slots = [...$('slots').children].map(r => [r.querySelector('input:not([type=color])').value.trim() || 'color', r.querySelector('input[type=color]').value.toUpperCase()]);
 }
 $('addSlot').onclick = () => {
   readSlotRows();
   if (slots.length >= MAX_SLOTS) return;
-  const palette = ['#E02020', '#20A040', '#F08020', '#8030C0', '#F070B0', '#808080', '#20C0E0', '#D4AF37', '#FFFFFF', '#151515', '#F0D020', '#2050E0'];
+  const palette = { '#E02020': 'red', '#20A040': 'green', '#F08020': 'orange', '#8030C0': 'purple', '#F070B0': 'pink', '#808080': 'gray', '#20C0E0': 'cyan', '#D4AF37': 'gold', '#FFFFFF': 'white', '#151515': 'black', '#F0D020': 'yellow', '#2050E0': 'blue' };
   const used = new Set(slots.map(s => s[1].toUpperCase()));
-  const c = palette.find(p => !used.has(p)) || '#808080';
-  slots.push([{ '#E02020': 'red', '#20A040': 'green', '#F08020': 'orange', '#8030C0': 'purple', '#F070B0': 'pink', '#808080': 'gray', '#20C0E0': 'cyan', '#D4AF37': 'gold' }[c] || 'color', c]);
+  const c = Object.keys(palette).find(p => !used.has(p)) || '#808080';
+  slots.push([palette[c] || 'color', c]);
   renderSlots(); status('Added a slot - set its color and click Save colors.');
 };
 $('printer').onchange = () => { settings.printer = $('printer').value; saveSettings(); readSlotRows(); renderSlots(); renderProps(); };
 $('saveSlots').onclick = () => guarded(async () => {
-  const rows = [...$('slots').children];
-  const colors = rows.map(r => r.querySelector('input[type=color]').value.toUpperCase());
-  const names = rows.map(r => r.querySelector('input:not([type=color])').value.trim() || 'slot');
+  readSlotRows();
   const oldBase = slotOf(baseColor());
-  const r = await api('/api/slots', { colors, names });
+  const r = await api('/api/slots', { colors: slots.map(s => s[1]), names: slots.map(s => s[0]) });
   slots = r.slots; shapes = {};
   project.base_color = slots[Math.min(oldBase, slots.length - 1)][1];
   for (const d of project.decals) await ensureShapes(d);
-  renderSlots(); markAll(); changed(); status('Slot colors saved.');
+  renderSlots(); markAll(); changed(); status('Slot colors saved — the Bionic shell-designer agent uses them too.');
 }, 'Save slots');
 $('baseColor').onchange = () => { project.base_color = $('baseColor').value; markAll(); changed(); };
 function updateBase() { if (project.base_color) material.uniforms.baseColor.value.set(project.base_color); }
@@ -839,6 +1220,7 @@ function renderSettings() {
   $('clearance').value = settings.clearance;
   $('layerH').value = settings.layer_height; $('defDepth').value = settings.default_depth;
   $('askFinish').checked = settings.ask_finish;
+  $('brushSize').value = brushSize; $('sizeVal').textContent = brushSize.toFixed(1) + ' mm';
   $('depthHelp').textContent = `${settings.default_depth} mm of color = ${layersOf(settings.default_depth)} layers. More layers = stronger, more solid color.`;
   $('holeHelp').textContent = settings.hole_mode === 'cut'
     ? ({ around: 'Designs run across the whole shell, leaving holes and their raised rims blank.',
@@ -864,16 +1246,17 @@ $('autoFace').onclick = () => rotateModel({ auto: true });
 $('resetRot').onclick = () => rotateModel({ reset: true });
 $('loadBtn').onclick = () => { const p = $('modelPath').value.trim().replace(/^"|"$/g, ''); if (p) openModel(p); };
 $('modelPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('loadBtn').click(); });
-$('exportPath').addEventListener('change', () => { project.export_path = $('exportPath').value.trim().replace(/^"|"$/g, ''); changed(); });
 
-// ------------------------------------------------------------------ autosave + checks
+// ------------------------------------------------------------------ save / checks
 let saveTimer = null, checkTimer = null;
 function changed() {
+  recordHistory();
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => api('/api/save', { project }).catch(() => {}), 600);
+  saveTimer = setTimeout(saveNow, 600);
   scheduleCheck();
   if (xrayOn) scheduleXray();
 }
+function saveNow() { api('/api/save', { project }).catch(() => {}); }
 function saveSettings() { api('/api/save', { settings }).catch(() => {}); }
 function scheduleXray() { clearTimeout(xrayTimer); xrayTimer = setTimeout(refreshXray, 700); }
 function scheduleCheck() {
@@ -889,21 +1272,37 @@ function scheduleCheck() {
 }
 
 // ------------------------------------------------------------------ export
+async function pickSavePath(kind, name) {   // native File Explorer 'Save As'
+  const r = await api('/api/save_dialog', { kind, name, last: kind === '3mf' ? (project.export_path || '') : (settings.last_svg || '') });
+  if (r.path) return r.path;
+  if (r.cancelled) return null;
+  const p = prompt(kind === '3mf' ? 'Save the 3MF as:' : 'Save the SVG as:', r.suggest || name);
+  return p ? p.trim().replace(/^"|"$/g, '') : null;
+}
+function showLastExport() { $('lastExport').textContent = project.export_path ? 'Last: ' + project.export_path : ''; $('lastExport').title = project.export_path || ''; }
 let lastExport = null;
 $('exportBtn').onclick = () => guarded(async () => {
   if (!hasModel) throw new Error('Import a shell first.');
+  const needing = project.decals.filter(d => !d.hidden && needsPaint(d).length);
+  if (needing.length) {
+    select(needing[0].id); setTool('bucket');
+    throw new Error(`"${needing[0].name}"${needing.length > 1 ? ` and ${needing.length - 1} more` : ''} still have colors that aren't loaded filaments (pink outlines). Repaint them with the bucket or a slot in the Colors list.`);
+  }
   const warnN = project.decals.filter(d => !d.hidden && ((checks[d.id] || {}).overlap_mm2 || 0) > 0.05).length;
   if (settings.hole_mode === 'warn' && warnN &&
       !confirm(`${warnN} design(s) cross a hole. Export anyway? (Anything over an opening won't print.)`)) return;
+  const path = await pickSavePath('3mf', stem(project.model_path) + '_designed.3mf');
+  if (!path) { status('Export cancelled.'); return; }
+  project.export_path = path; showLastExport();
   status('Building the 3MF… (a few seconds)');
   const r = await api('/api/export', { project, settings });
   lastExport = r.saved;
-  const rows = r.objects.flatMap(o => o.parts).map(p => `<tr><td><span class="sw" style="display:inline-block;width:12px;height:12px;border-radius:3px;background:${p.color}"></span> ${esc(p.part)}</td><td>${esc(slotName(p.slot - 1))}</td></tr>`).join('');
+  const rows = r.objects.flatMap(o => o.parts).map(p => `<tr><td>${swatch(p.color)} ${esc(p.part)}</td><td>${esc(slotName(p.slot - 1))}</td></tr>`).join('');
   const notes = [...(r.notes || []), ...(r.warnings || [])];
   $('exportBody').innerHTML = `<div>Saved to <code>${esc(r.saved)}</code></div>
     <table><tr><th>Part</th><th>Prints with</th></tr>${rows}</table>
     ${notes.length ? '<div class="warn">' + notes.map(esc).join('\n') + '</div>' : ''}
-    <div class="muted small">Open it in your slicer (Anycubic Slicer Next, Orca, Bambu Studio) — every part is already on its filament slot.</div>`;
+    <div class="muted small">Open it in your slicer (Bambu Studio, OrcaSlicer, Anycubic Slicer Next) — every part is already on its filament slot.</div>`;
   $('exportDlg').showModal();
   status('Exported ' + r.saved);
 }, 'Export');
@@ -917,11 +1316,60 @@ $('showFolder').onclick = () => lastExport && api('/api/open_folder', { path: la
   const st = await api('/api/state');
   slots = st.slots; settings = { ...settings, ...st.settings }; library = st.library;
   project = { ...project, ...(st.project || {}) };
-  renderSlots(); renderSettings(); renderLibrary(); updateBase();
-  $('exportPath').value = project.export_path || '';
+  project.decals.forEach(normalizeDecal);
+  renderSlots(); renderSettings(); renderLibrary(); updateBase(); showLastExport(); setTool('select');
   renderList(); renderProps();
   if (st.model) {
     $('modelPath').value = st.model;
     await guarded(async () => afterModelLoaded({ loaded: st.model, project: st.project, bodies: [] }), 'Reopen model');
   } else if (library.length) $('libBox').open = true;
+  if (!settings.ai_prompted) {   // first run: offer to connect AI apps that were found
+    try {
+      const r = await api('/api/ai_apps');
+      settings.ai_prompted = true; saveSettings();
+      if (r.apps.some(a => a.found && !a.installed && !a.error)) { await showAiApps(); $('aiDlg').showModal(); }
+    } catch (e) { /* not important */ }
+  }
 })();
+
+// ------------------------------------------------------------------ AI apps (MCP connections)
+async function showAiApps() {
+  const r = await api('/api/ai_apps');
+  $('aiManual').textContent = r.manual;
+  const t = $('aiTable'); t.innerHTML = '<tr><th>App</th><th>Status</th><th></th></tr>';
+  for (const a of r.apps) {
+    const tr = document.createElement('tr');
+    const st = !a.found ? '<span class="st no">not found on this PC</span>'
+      : a.error ? `<span class="st warn">${esc(a.error)}</span>`
+      : a.installed ? `<span class="st ok">✓ connected${a.entry && a.entry !== 'shell-studio' ? ' (as ' + esc(a.entry) + ')' : ''}</span>` : '<span class="st no">not connected</span>';
+    tr.innerHTML = `<td title="${esc(a.config)}">${esc(a.name)}</td><td>${st}</td><td></td>`;
+    if (a.found && !a.error) {
+      const b = document.createElement('button');
+      b.textContent = a.installed ? 'Remove' : 'Install';
+      if (!a.installed) b.className = 'primary';
+      b.onclick = () => guarded(async () => {
+        const res = await api('/api/ai_install', { id: a.id, remove: a.installed });
+        status((a.installed ? 'Removed from ' : 'Connected to ') + a.name + '. ' + (res.note || ''));
+        showAiApps();
+      }, a.name);
+      tr.lastChild.appendChild(b);
+    }
+    t.appendChild(tr);
+  }
+}
+$('aiBtn').onclick = () => guarded(async () => { await showAiApps(); $('aiDlg').showModal(); }, 'AI apps');
+$('aiRefresh').onclick = () => guarded(showAiApps);
+$('aiClose').onclick = () => $('aiDlg').close();
+
+// test / automation hook: screen position of a top-view point
+window.__studio = {
+  get project() { return project; },
+  screenOf(u, v) {
+    if (!mesh) return null;
+    const rc = new THREE.Raycaster(new THREE.Vector3(u, v, modelCenter.z + modelSize * 4), new THREE.Vector3(0, 0, -1));
+    const h = rc.intersectObject(mesh, false)[0]; if (!h) return null;
+    const p = h.point.clone().project(camera), r = canvas.getBoundingClientRect();
+    return [r.left + (p.x + 1) / 2 * r.width, r.top + (1 - p.y) / 2 * r.height];
+  },
+  localToUV(id, x, y) { const d = project.decals.find(q => q.id === id); return toUV(d, x, y); },
+};

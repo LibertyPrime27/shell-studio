@@ -132,13 +132,14 @@ def geom_layers_to_svg(layers, frame_w: float, frame_h: float) -> str:
 
 
 def trace_image(m, path: str, colors: int = 1, remove_bg: bool = True, threshold: int = 128,
-                invert: bool = False, smooth: float = 0.3, width_mm: float = 100.0, color: str | None = None):
+                invert: bool = False, smooth: float = 0.3, width_mm: float = 100.0, color: str | None = None,
+                snap: bool = True):
     """Trace a bitmap into vector shapes in the loaded filament colors.
     Returns (svg_text, layers, frame_w, frame_h)."""
     from PIL import Image
     with Image.open(path) as im:
         w, h = im.size
-    layers = m.image_layers(str(path), width_mm, int(colors), None, bool(remove_bg), int(threshold), bool(invert))
+    layers = m.image_layers(str(path), width_mm, int(colors), None, bool(remove_bg), int(threshold), bool(invert), snap)
     if int(colors) == 1:
         layers = [(m.slot_color(m.slot_index(color or "#FFFFFF")), g) for _, g in layers]
     if smooth > 0:  # round off pixel stair-steps
@@ -150,21 +151,51 @@ def trace_image(m, path: str, colors: int = 1, remove_bg: bool = True, threshold
 
 # ------------------------------------------------------------------ 3D design files (logos as STL/OBJ/3MF)
 
+def _face_colors(g):
+    """Per-face RGB colors of a mesh, or None when it has no colors."""
+    try:
+        vis = g.visual
+        if vis is None or vis.kind is None:
+            return None
+        if vis.kind == "texture":
+            vis = vis.to_color()
+        fc = np.asarray(vis.face_colors)[:, :3]
+        return fc if len(fc) == len(g.faces) else None
+    except Exception:
+        return None
+
+
 def load_design_mesh(path: str):
+    """Mesh + per-face colors (None if the file carries no colors). Multi-part files keep each part's color."""
     import trimesh
     loaded = trimesh.load(str(path))
     if isinstance(loaded, trimesh.Scene):
-        loaded = loaded.dump(concatenate=True)
+        parts, cols, any_col = [], [], False
+        for node in loaded.graph.nodes_geometry:
+            T, gname = loaded.graph[node]
+            g = loaded.geometry[gname]
+            if not isinstance(g, trimesh.Trimesh) or len(g.faces) == 0:
+                continue
+            fc = _face_colors(g)
+            any_col |= fc is not None
+            g2 = trimesh.Trimesh(np.asarray(g.vertices), np.asarray(g.faces), process=False)
+            g2.apply_transform(T)
+            parts.append(g2)
+            cols.append(fc if fc is not None else np.full((len(g.faces), 3), 255, np.uint8))
+        if not parts:
+            raise ValueError("No mesh found in that file.")
+        mesh = trimesh.util.concatenate(parts)
+        return mesh, (np.vstack(cols) if any_col else None)
     if not isinstance(loaded, trimesh.Trimesh) or len(loaded.faces) == 0:
         raise ValueError("No mesh found in that file.")
-    return loaded
+    return loaded, _face_colors(loaded)
 
 
 def design_from_mesh(m, path: str, width_mm: float = 100.0, res_px: int = 600):
     """A 3D design (e.g. a logo with thickness) -> its outline seen from its thinnest side, plus a
     normalized relief map (0..1) for raising it with its own shape.
     Returns dict(layers, frame_w, frame_h, thickness_mm, relief(np.ndarray HxW, row 0 = top))."""
-    mesh = load_design_mesh(path)
+    mesh, face_rgb = load_design_mesh(path)
     ext = mesh.extents
     axis = int(np.argmin(ext))  # look along the thinnest axis
     a, b = [i for i in range(3) if i != axis]
@@ -175,7 +206,7 @@ def design_from_mesh(m, path: str, width_mm: float = 100.0, res_px: int = 600):
     nx, ny = int(span_a / res) + 3, int(span_b / res) + 3
     # top view of the design: u = axis a, v = axis b, nearest surface = largest coordinate on the thin axis
     verts2 = np.stack([pts[:, a], pts[:, b], pts[:, axis]], 1)
-    depth, _ = m.rasterize(verts2, mesh.faces, "top", lo[a] - res, hi[b] + res, res, nx, ny)
+    depth, fidx = m.rasterize(verts2, mesh.faces, "top", lo[a] - res, hi[b] + res, res, nx, ny)
     valid = np.isfinite(depth)
     if not valid.any():
         raise ValueError("Couldn't read the design's shape.")
@@ -189,7 +220,29 @@ def design_from_mesh(m, path: str, width_mm: float = 100.0, res_px: int = 600):
     if g is None:
         raise ValueError("The design's outline is too thin to print at this size.")
     fw, fh = nx * res * k, ny * res * k
-    return {"layers": [("#FFFFFF", g)], "frame_w": fw, "frame_h": fh, "thickness_mm": thick,
+    layers, colored = [("#FFFFFF", g)], False
+    if face_rgb is not None:  # colors seen from the top of the design
+        pix = np.zeros((ny, nx, 3), np.uint8)
+        pix[valid] = face_rgb[fidx[valid]]
+        cols = pix[valid].astype(np.int32)
+        uniq, inv = np.unique(cols // 8, axis=0, return_inverse=True)
+        if len(uniq) > 1:
+            if len(uniq) > 8:  # too many shades: merge to 8 colors
+                pal, lab = m.kmeans_colors(cols.astype(float), 8)
+            else:
+                pal = np.array([cols[inv.ravel() == i].mean(0) for i in range(len(uniq))]).round().astype(int)
+                lab = inv.ravel()
+            full = np.full(valid.shape, -1)
+            full[valid] = lab
+            layers = []
+            for i, c in enumerate(pal):
+                gi = m.mask_to_polys(np.pad(full == i, 4), res * k)
+                if gi is not None:
+                    layers.append(("#%02X%02X%02X" % tuple(int(x) for x in c), gi))
+            colored = len(layers) > 1
+            if not layers:
+                layers = [("#FFFFFF", g)]
+    return {"layers": layers, "frame_w": fw, "frame_h": fh, "thickness_mm": thick, "colored": colored,
             "relief": relief.astype(np.float32), "aspect": fh / fw}
 
 
@@ -235,3 +288,45 @@ def raisable_zone(m, view: str, max_slope: float = 1.0, edge: float = 0.8):
         g = g.buffer(-edge).buffer(edge * 0.5)
     m.S["cache"][key] = g
     return g
+
+
+def detect_image_colors(m, path: str, remove_bg: bool = True, max_k: int = 6):
+    """How many distinct colors a picture's design has (background ignored) and what they are.
+    Flat artwork: counts the real colors (anti-aliasing ignored). Photos: picks k by the elbow of k-means.
+    Returns {"count": k, "colors": ["#RRGGBB", ...] (most used first)}."""
+    from PIL import Image
+    with Image.open(path) as im:
+        im = im.convert("RGBA")
+        im.thumbnail((240, 240))
+        arr = np.array(im)
+    rgb = arr[..., :3].astype(np.int32)
+    has_alpha = (arr[..., 3] < 250).any()
+    fg = arr[..., 3] > 127
+    if remove_bg and not has_alpha:
+        corners = np.stack([rgb[0, 0], rgb[0, -1], rgb[-1, 0], rgb[-1, -1], rgb[0, rgb.shape[1] // 2], rgb[-1, rgb.shape[1] // 2]])
+        fg = np.abs(rgb - np.median(corners, 0)).sum(-1) > 60
+    pix = rgb[fg].astype(np.float64)
+    if len(pix) < 20:
+        return {"count": 1, "colors": []}
+    q = (pix // 24).astype(np.int64)
+    uniq, inv, counts = np.unique(q, axis=0, return_inverse=True, return_counts=True)
+    inv = inv.ravel()
+    big = np.nonzero(counts >= 0.02 * len(pix))[0]
+    if 1 <= len(big) <= max_k and counts[big].sum() >= 0.85 * len(pix):  # flat-color art
+        cols = [pix[inv == i].mean(0) for i in big[np.argsort(-counts[big])]]
+        # merge near-identical shades
+        out = []
+        for c in cols:
+            if all(np.abs(c - o).sum() > 60 for o in out):
+                out.append(c)
+    else:
+        prev, out = None, None
+        for k in range(1, max_k + 1):
+            pal, lab = m.kmeans_colors(pix, k)
+            err = float(((pix - pal[lab]) ** 2).sum(1).mean())
+            if prev is not None and err > prev * 0.6:  # not much better than k-1: stop
+                break
+            prev = err
+            order = np.argsort(-np.bincount(lab, minlength=k))
+            out = [pal[i] for i in order]
+    return {"count": len(out), "colors": ["#%02X%02X%02X" % tuple(int(round(x)) for x in c) for c in out]}

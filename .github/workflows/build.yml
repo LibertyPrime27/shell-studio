@@ -43,13 +43,16 @@ jobs:
           out = m.export_3mf("smoke.3mf")
           assert len(out["objects"][0]["parts"]) == 2, out
           print("export ok:", out["saved"])
+          import shell_designer, ai_apps
+          print("mcp tools module ok; ai apps found:", [a["name"] for a in ai_apps.detect() if a["found"]])
 
       - name: Build app folder (ShellStudio\ShellStudio.exe)
         run: >
           pyinstaller --noconfirm --clean --windowed --name ShellStudio
           --icon studio/icon.ico --add-data "studio;studio"
           --collect-all manifold3d --collect-data trimesh --collect-all webview
-          --hidden-import sd_impl --hidden-import studio_engine
+          --hidden-import mcp.server.fastmcp --exclude-module mcp.cli
+          --hidden-import sd_impl --hidden-import studio_engine --hidden-import shell_designer --hidden-import ai_apps
           --exclude-module matplotlib --exclude-module tkinter
           shell_studio.py
 
@@ -58,9 +61,19 @@ jobs:
           pyinstaller --noconfirm --onefile --windowed --name ShellStudio-portable
           --icon studio/icon.ico --add-data "studio;studio"
           --collect-all manifold3d --collect-data trimesh --collect-all webview
-          --hidden-import sd_impl --hidden-import studio_engine
+          --hidden-import mcp.server.fastmcp --exclude-module mcp.cli
+          --hidden-import sd_impl --hidden-import studio_engine --hidden-import shell_designer --hidden-import ai_apps
           --exclude-module matplotlib --exclude-module tkinter
           shell_studio.py
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) { choco install innosetup -y --no-progress }
+          $ver = if ("${{ github.ref }}" -like "refs/tags/v*") { "${{ github.ref_name }}".TrimStart("v") } else { "0.0.0-dev" }
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DAppVersion=$ver" installer.iss
 
       - name: Package
         shell: pwsh
@@ -73,6 +86,7 @@ jobs:
         with:
           name: ShellStudio-windows
           path: |
+            dist/ShellStudio-Setup.exe
             dist/ShellStudio-windows.zip
             dist/ShellStudio-portable.exe
 
@@ -81,6 +95,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/ShellStudio-Setup.exe
             dist/ShellStudio-windows.zip
             dist/ShellStudio-portable.exe
           generate_release_notes: true

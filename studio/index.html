@@ -20,8 +20,9 @@
     <button id="xrayBtn" class="toggle" title="See through the shell: shows the real printed color parts and how deep they go">X-ray</button>
   </div>
   <div class="export">
-    <input id="exportPath" placeholder="Export path (blank = next to the model, _designed.3mf)">
-    <button id="exportBtn" class="primary">Export 3MF</button>
+    <button id="aiBtn" title="Connect Shell Studio's tools to Claude, LM Studio, Cursor and other AI apps">AI apps</button>
+    <span id="lastExport" class="muted small"></span>
+    <button id="exportBtn" class="primary" title="Choose where to save the multi-color 3MF">Export 3MF…</button>
   </div>
 </header>
 
@@ -101,10 +102,24 @@
 
   <div id="viewport">
     <canvas id="three"></canvas>
+    <div id="toolbar" hidden>
+      <div class="tools">
+        <button data-tool="select" title="Select / move (V)">⬚<span>Select</span></button>
+        <button data-tool="pencil" title="Pencil - thin line (P)">✎<span>Pencil</span></button>
+        <button data-tool="brush" title="Brush (B)">🖌<span>Brush</span></button>
+        <button data-tool="bucket" title="Bucket - recolor the shape you click (G)">🪣<span>Bucket</span></button>
+        <button data-tool="eraser" title="Eraser - erases paint strokes (E)">⌫<span>Eraser</span></button>
+        <button data-tool="eyedrop" title="Pick a color from the model (I)">💧<span>Pick</span></button>
+      </div>
+      <div class="swatches" id="swatches"></div>
+      <label class="size" id="sizeRow">Size <input id="brushSize" type="range" min="0.8" max="12" step="0.2"><span id="sizeVal"></span></label>
+      <div class="undo"><button id="undoBtn" title="Undo (Ctrl+Z)">↶</button><button id="redoBtn" title="Redo (Ctrl+Y)">↷</button></div>
+    </div>
     <div id="emptyMsg">Import a shell or part to decorate (button on the left, or drop an STL / OBJ / 3MF here)</div>
     <div id="xrayLegend" hidden></div>
     <div id="help">Left-drag: rotate · Right-drag: pan · Wheel: zoom · Drag a design to move it · Corner squares: resize · Round knob: rotate<br>
-      Keys: arrows nudge (Shift = 5 mm) · R / Shift+R rotate 15° · + / − resize · Ctrl+D duplicate · Delete remove · Esc deselect · X x-ray</div>
+      Shift/Ctrl+click: select several · Ctrl+A: all · arrows nudge · R rotate · +/− resize · Ctrl+D duplicate · Del remove · Ctrl+Z undo · X x-ray<br>
+      Paint tools: left-drag paints · right-drag rotates the view · middle-drag pans</div>
     <div id="busy" hidden>Working…</div>
   </div>
 
@@ -112,13 +127,16 @@
     <div id="noSel" class="muted">Select a design to edit it.</div>
     <div id="props" hidden>
       <h3 id="propTitle">Design</h3>
+      <div id="groupInfo" class="muted small" hidden></div>
       <label class="field" id="textField">Text <input id="pText"></label>
+      <div id="singleOnly">
       <label class="field">Width <input id="pWidth" type="number" min="2" max="400" step="0.5"> mm</label>
       <label class="field">Rotation <input id="pRot" type="number" step="1"> °</label>
       <label class="field check"><input id="pMirror" type="checkbox"> Mirror</label>
       <label class="field">Projected from <select id="pView">
         <option value="top">top</option><option value="front">front</option><option value="back">back</option>
         <option value="left">left</option><option value="right">right</option><option value="bottom">bottom</option></select></label>
+      </div>
 
       <h4>Finish</h4>
       <div class="seg" id="pStyle">
@@ -137,9 +155,11 @@
 
       <h4>Colors</h4>
       <div id="pColors"></div>
+      <div id="pNeedPaint" class="warn"></div>
 
       <div class="row actions">
-        <button id="saveSvgBtn" title="Save this design as an SVG file in Downloads">Save SVG</button>
+        <button id="splitBtn" title="Break into separate shapes you can move, resize and paint one at a time">Split into parts</button>
+        <button id="saveSvgBtn" title="Save this design as an SVG file">Save SVG</button>
         <button id="dupBtn">Duplicate</button>
         <button id="delBtn" class="danger">Delete</button>
       </div>
@@ -156,6 +176,14 @@
   <div class="row"><button id="showFolder">Show in folder</button><button id="closeDlg" class="primary">OK</button></div>
 </dialog>
 
+<dialog id="aiDlg">
+  <h3>Connect to AI apps</h3>
+  <div class="muted small">Adds the Shell Studio tools (MCP) to AI apps on this PC, so your AI can load shells, place designs and export 3MFs — using the same filament slots as this app.</div>
+  <table id="aiTable"></table>
+  <details><summary>Other app? Use this MCP config</summary><pre id="aiManual"></pre></details>
+  <div class="row end"><button id="aiRefresh">Scan again</button><button id="aiClose" class="primary">Done</button></div>
+</dialog>
+
 <dialog id="importDlg">
   <h3 id="impTitle">Add design</h3>
   <div id="impAsk" class="askbox" hidden>
@@ -169,14 +197,23 @@
     </div>
     <div id="impTrace">
       <h4>Convert to SVG</h4>
-      <label class="field">Colors <select id="tColors"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></label>
-      <label class="field" id="tColorRow">Print in <select id="tColor"></select></label>
+      <label class="field" id="tColorsRow">Colors to trace <select id="tColors"><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></label>
       <label class="field check"><input id="tRemoveBg" type="checkbox"> Remove background</label>
       <label class="field check"><input id="tInvert" type="checkbox"> Invert</label>
       <label class="field">Threshold <input id="tThreshold" type="range" min="10" max="245"></label>
       <label class="field">Smoothing <input id="tSmooth" type="range" min="0" max="1.5" step="0.05"></label>
     </div>
     <div id="impMeshInfo" class="muted small"></div>
+    <div id="impColors">
+      <h4>Colors <span id="impDetected" class="detected"></span></h4>
+      <div class="seg" id="impColorMode">
+        <button data-cm="one" title="Everything in one filament color">One color</button>
+        <button data-cm="match" title="Each color becomes the closest loaded filament">Match my filaments</button>
+        <button data-cm="keep" title="Keep the file's own colors - you repaint them with the bucket before exporting">Keep file colors</button>
+      </div>
+      <label class="field" id="impOneRow">Color <select id="impOneColor"></select></label>
+      <div id="impCmHelp" class="muted small"></div>
+    </div>
     <h4>How should it go on?</h4>
     <div class="seg" id="impFinish">
       <button data-f="inlay">Flat color</button>

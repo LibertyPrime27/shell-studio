@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11,<3.13"
-# dependencies = ["numpy", "trimesh>=4.4", "manifold3d>=3.0", "shapely>=2.0", "pillow>=10",
+# dependencies = ["mcp>=1.30,<2", "numpy", "trimesh>=4.4", "manifold3d>=3.0", "shapely>=2.0", "pillow>=10",
 #                 "opencv-python-headless>=4.8", "networkx", "lxml", "svgelements>=1.9",
 #                 "pywebview>=5; sys_platform == 'win32'"]
 # ///
@@ -9,7 +9,8 @@ part). Drag SVG / PNG / JPG / 3D logos onto the model, preview them projected on
 flat color, engraved, engraved+colored or raised, and export a multi-color 3MF with filament slots
 (Anycubic ACE / Bambu AMS style) already assigned.
 
-Run from source:  uv run --script shell_studio.py   [--browser]  [--no-window]
+Run from source:  uv run --script shell_studio.py   [--browser]  [--no-window]  [--mcp]
+--mcp runs the Shell Studio tools as an MCP server (stdio) for AI apps (Claude, LM Studio, Cursor, ...).
 """
 
 from __future__ import annotations
@@ -37,9 +38,11 @@ VERSION = "1.0.0"
 FROZEN = getattr(sys, "frozen", False)
 CODE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 WEB = CODE / "studio"
+AGENT_DIR = Path.home() / ".local" / "share" / "shell-designer"  # the shell-designer MCP agent, if installed
 if FROZEN:  # installed app: keep user data in %LOCALAPPDATA%\ShellStudio
     DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ShellStudio"
-    os.environ.setdefault("SD_CONFIG_FILE", str(DATA / "sd_config.json"))
+    # filament slots + printer live in one file shared with the local shell-designer agent when it exists
+    os.environ.setdefault("SD_CONFIG_FILE", str((AGENT_DIR if AGENT_DIR.is_dir() else DATA) / "sd_config.json"))
 else:       # running from source next to sd_impl.py (shares filament slots with the shell-designer MCP)
     DATA = CODE / "studio_data"
 ASSETS, MODELS, PROJECTS = DATA / "assets", DATA / "models", DATA / "projects"
@@ -58,6 +61,7 @@ _mod = None
 _mtime = None
 sys.path.insert(0, str(CODE))
 import studio_engine as se  # noqa: E402
+import ai_apps  # noqa: E402
 
 
 def eng():
@@ -175,37 +179,80 @@ def svg_frame(svg: str):
     return vw, vh
 
 
+def paint_geometry(dec: dict):
+    """Paint strokes (pencil / brush / eraser) -> [(color, geometry)] in the decal's own units (scale 1)."""
+    from shapely.geometry import LineString, Point
+    from shapely.ops import unary_union
+    per: dict[str, object] = {}
+    order: list[str] = []
+    for st in dec.get("strokes", []):
+        pts = [tuple(p) for p in st.get("pts", [])]
+        if not pts:
+            continue
+        w = max(0.2, float(st.get("w", 1.0)))
+        g = (Point(pts[0]) if len(pts) == 1 else LineString(pts)).buffer(w / 2, resolution=12)
+        if st.get("erase"):
+            for c in order:
+                per[c] = per[c].difference(g)
+            continue
+        c = st.get("c", "#FFFFFF").upper()
+        for c2 in order:  # newer paint covers older paint
+            if c2 != c:
+                per[c2] = per[c2].difference(g)
+        per[c] = unary_union([per[c], g]) if c in per else g
+        if c not in order:
+            order.append(c)
+    return [(c, per[c]) for c in order if not per[c].is_empty]
+
+
 def source_layers(dec: dict, width_mm: float):
-    """Layers for a decal at a frame width, centered on 0,0 -> (layers, frame_w, frame_h)."""
+    """Layers for a decal at a frame width, centered on 0,0 -> (layers, frame_w, frame_h).
+    color_mode: 'match' = snap file colors to the loaded filaments, 'keep' = keep the file's colors
+    (must be repainted before export), 'one' = everything in params.color."""
     from shapely import affinity
     m = eng()
     kind, prm = dec["kind"], dec.get("params", {})
+    mode = dec.get("color_mode", "match")
+    snap = mode != "keep"
     if kind == "svg":
         svg = asset_path(dec["asset"]).read_text(encoding="utf-8", errors="replace")
         vw, vh = svg_frame(svg)
-        return m.svg_layers(svg, width_mm), width_mm, width_mm * vh / vw
-    if kind == "image":  # legacy: traced on the fly
-        from PIL import Image
+        layers, fw, fh = m.svg_layers(svg, width_mm, snap=snap), width_mm, width_mm * vh / vw
+    elif kind == "image":  # legacy: traced on the fly
         p = asset_path(dec["asset"])
-        with Image.open(p) as im:
-            w, h = im.size
         _, layers, fw, fh = se.trace_image(m, str(p), prm.get("colors", 1), prm.get("remove_bg", True),
                                            prm.get("threshold", 128), prm.get("invert", False),
-                                           prm.get("smooth", 0.3), width_mm, prm.get("color"))
-        return layers, fw, fh
-    if kind == "text":
+                                           prm.get("smooth", 0.3), width_mm, prm.get("color"), snap)
+    elif kind == "text":
         base = m.text_layers(prm.get("text", "TEXT") or "TEXT", 10.0, prm.get("color", "#FFFFFF"),
                              prm.get("font", "arialbd.ttf"))
         b = np.array([g.bounds for _, g in base])
         bw, bh = b[:, 2].max() - b[:, 0].min(), b[:, 3].max() - b[:, 1].min()
-        s = width_mm / bw
-        return [(m.slot_color(m.slot_index(c)), affinity.scale(g, s, s, origin=(0, 0))) for c, g in base], width_mm, bh * s
-    if kind == "mesh":
+        sc = width_mm / bw
+        layers, fw, fh = [(m.slot_color(m.slot_index(c)), affinity.scale(g, sc, sc, origin=(0, 0))) for c, g in base], width_mm, bh * sc
+    elif kind == "mesh":
         md = mesh_design(dec["asset"])
-        s = width_mm / md["frame_w"]
-        col = m.slot_color(m.slot_index(prm.get("color", "#FFFFFF")))
-        return [(col, affinity.scale(g, s, s, origin=(0, 0))) for _, g in md["layers"]], width_mm, md["frame_h"] * s
-    raise ValueError(f"unknown design kind {kind}")
+        sc = width_mm / md["frame_w"]
+        if md.get("colored") and mode != "one":
+            layers = [((m.slot_color(m.slot_index(c)) if snap else c), affinity.scale(g, sc, sc, origin=(0, 0)))
+                      for c, g in md["layers"]]
+        else:
+            col = m.slot_color(m.slot_index(prm.get("color", "#FFFFFF")))
+            layers = [(col, affinity.scale(g, sc, sc, origin=(0, 0))) for _, g in md["layers"]]
+        fw, fh = width_mm, md["frame_h"] * sc
+    elif kind == "paint":
+        base = paint_geometry(dec)
+        bw = max(1e-3, float(dec.get("base_w") or 1.0))
+        sc = width_mm / bw
+        layers = [(c, affinity.scale(g, sc, sc, origin=(0, 0))) for c, g in base]
+        bh = float(dec.get("base_h") or bw)
+        fw, fh = width_mm, bh * sc
+    else:
+        raise ValueError(f"unknown design kind {kind}")
+    if mode == "one" and kind in ("svg", "image", "mesh") and layers:
+        from shapely.ops import unary_union
+        layers = [(m.slot_color(m.slot_index(prm.get("color", "#FFFFFF"))), unary_union([g for _, g in layers]))]
+    return layers, fw, fh
 
 
 def recolor(layers, dec):
@@ -215,13 +262,45 @@ def recolor(layers, dec):
     cmap = {k.upper(): v for k, v in (dec.get("colors") or {}).items()}
     merged: dict[str, list] = {}
     order: list[str] = []
+    keep = dec.get("color_mode") == "keep"
     for c, g in layers:
-        c2 = m.slot_color(m.slot_index(cmap.get(c.upper(), c)))
+        o = cmap.get(c.upper())
+        c2 = m.slot_color(m.slot_index(o)) if o else (c.upper() if keep else m.slot_color(m.slot_index(c)))
         if c2 not in merged:
             merged[c2] = []
             order.append(c2)
         merged[c2].append(g)
     return [(c, unary_union(merged[c])) for c in order]
+
+
+def apply_fills(layers, dec, width_mm: float):
+    """Bucket fills: each {x, y, c} (decal-local point / width) recolors the separate shape under it."""
+    fills = dec.get("fills") or []
+    if not fills:
+        return layers
+    from shapely.geometry import Point
+    from shapely.ops import unary_union
+    m = eng()
+    polys = []
+    for c, g in layers:
+        for p in (g.geoms if hasattr(g, "geoms") else [g]):
+            if p.geom_type == "Polygon" and not p.is_empty:
+                polys.append([c, p])
+    for f in fills:
+        pt = Point(float(f["x"]) * width_mm, float(f["y"]) * width_mm)
+        for item in reversed(polys):
+            if item[1].contains(pt):
+                item[0] = m.slot_color(m.slot_index(f["c"]))
+                break
+    merged: dict[str, list] = {}
+    for c, p in polys:
+        merged.setdefault(c, []).append(p)
+    return [(c, unary_union(ps)) for c, ps in merged.items()]
+
+
+def unassigned_colors(layers) -> list[str]:
+    slots = {c.upper() for _, c in eng().load_slots()}
+    return sorted({c.upper() for c, _ in layers if c.upper() not in slots})
 
 
 def place_layers(layers, dec):
@@ -317,7 +396,7 @@ def clean(g):
 def decal_geometry(dec, st):
     """Final placed layers with hole handling applied -> (layers, overlap_mm2)."""
     layers, _, _ = source_layers(dec, float(dec["width"]))
-    layers = place_layers(recolor(layers, dec), dec)
+    layers = place_layers(apply_fills(recolor(layers, dec), dec, float(dec["width"])), dec)
     ex = exclusion(dec["view"], st)
     overlap = 0.0
     if ex is not None:
@@ -333,7 +412,7 @@ def decal_geometry(dec, st):
     return layers, overlap
 
 
-def prepare_designs(proj: dict, st: dict) -> list[str]:
+def prepare_designs(proj: dict, st: dict, strict: bool = False) -> list[str]:
     """Load the project's designs into the engine. Returns notes for the user."""
     m = eng()
     m.need_model()
@@ -345,6 +424,14 @@ def prepare_designs(proj: dict, st: dict) -> list[str]:
             continue
         layers, ov = decal_geometry(dec, st)
         label = dec.get("name") or dec["kind"]
+        bad = unassigned_colors(layers)
+        if bad:
+            if strict:
+                raise ValueError(f'"{label}" still has colors that aren\'t loaded filaments ({", ".join(bad)}). '
+                                 "Repaint them with the bucket, pick a slot under Colors, or switch it to 'Match my filaments'.")
+            m_ = eng()
+            layers = [(m_.slot_color(m_.slot_index(c)), g) for c, g in layers]
+            notes.append(f"{label}: colors {', '.join(bad)} need repainting (shown as nearest filament)")
         colored = dec.get("style", "inlay") == "inlay" or (dec.get("style") == "engrave" and dec.get("fill", True))
         walls = wall_layers(layers, dec["view"], st) if colored else []
         if ov > 0.05:
@@ -377,7 +464,8 @@ def api_state(_q, _b):
     m = eng()
     mp = STATE.get("model_path")
     return {"version": VERSION, "slots": m.load_slots(), "model": mp, "project": load_project(mp),
-            "settings": settings(), "library": library(), "downloads": str(Path.home() / "Downloads")}
+            "settings": {**settings(), "printer": m.load_printer()}, "library": library(),
+            "downloads": str(Path.home() / "Downloads"), "slot_file": str(m.CONFIG_FILE)}
 
 
 def _open_model(path: str):
@@ -491,11 +579,23 @@ def api_asset(q, raw):
         if kind == "mesh":
             md = mesh_design(aid)
             info.update(thickness_mm=round(md["thickness_mm"], 2), aspect=md["aspect"],
-                        preview=se.geom_layers_to_svg([("#DDDDDD", g) for _, g in md["layers"]], md["frame_w"], md["frame_h"]))
+                        file_colors=[c for c, _ in md["layers"]] if md.get("colored") else [],
+                        preview=se.geom_layers_to_svg(md["layers"] if md.get("colored") else [("#DDDDDD", g) for _, g in md["layers"]],
+                                                      md["frame_w"], md["frame_h"]))
+        elif kind == "svg":
+            try:
+                info["file_colors"] = [c for c, _ in eng().svg_layers(p.read_text(encoding="utf-8", errors="replace"), REF_W, snap=False)]
+            except Exception as e:
+                raise ValueError(f"Couldn't read that SVG: {e}")
         elif kind == "image":
             from PIL import Image
             with Image.open(p) as im:
                 info["size"] = im.size
+            try:
+                info["detected"] = se.detect_image_colors(eng(), str(p))
+            except Exception as e:
+                log.warning("color detection failed: %s", e)
+                info["detected"] = {"count": 1, "colors": []}
     return info
 
 
@@ -507,7 +607,7 @@ def api_trace(_q, b):
         svg, layers, fw, fh = se.trace_image(m, str(asset_path(b["asset"])), int(prm.get("colors", 1)),
                                              bool(prm.get("remove_bg", True)), int(prm.get("threshold", 128)),
                                              bool(prm.get("invert", False)), float(prm.get("smooth", 0.3)),
-                                             REF_W, prm.get("color"))
+                                             REF_W, prm.get("color"), prm.get("mode", "match") != "keep")
     out = {"svg": svg, "colors": [c for c, _ in layers], "frame": [fw, fh]}
     if b.get("save"):
         raw = svg.encode()
@@ -518,26 +618,149 @@ def api_trace(_q, b):
 
 
 def api_save_svg(_q, b):
-    """Write a design's SVG to the Downloads folder."""
+    """Write a design's SVG to the chosen path (or Downloads)."""
     src = asset_path(b["asset"])
-    name = "".join(ch for ch in (b.get("name") or "design") if ch.isalnum() or ch in " ._-").strip() or "design"
-    name = Path(name).stem + ".svg"
-    dst = Path.home() / "Downloads" / name
+    if b.get("path"):
+        dst = Path(b["path"])
+    else:
+        name = "".join(ch for ch in (b.get("name") or "design") if ch.isalnum() or ch in " ._-").strip() or "design"
+        dst = Path.home() / "Downloads" / (Path(name).stem + ".svg")
+    if dst.suffix.lower() != ".svg":
+        dst = dst.with_suffix(".svg")
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(src.read_bytes())
     return {"saved": str(dst)}
 
 
+WINDOW = None  # the native app window (pywebview), when running as an app
+
+
+def _win_save_dialog(title: str, default: Path, ext: str, desc: str):
+    """Classic Windows 'Save As' dialog via comdlg32 (no extra packages)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class OFN(ctypes.Structure):
+        _fields_ = [("lStructSize", wintypes.DWORD), ("hwndOwner", wintypes.HWND), ("hInstance", wintypes.HINSTANCE),
+                    ("lpstrFilter", wintypes.LPCWSTR), ("lpstrCustomFilter", wintypes.LPWSTR), ("nMaxCustFilter", wintypes.DWORD),
+                    ("nFilterIndex", wintypes.DWORD), ("lpstrFile", wintypes.LPWSTR), ("nMaxFile", wintypes.DWORD),
+                    ("lpstrFileTitle", wintypes.LPWSTR), ("nMaxFileTitle", wintypes.DWORD), ("lpstrInitialDir", wintypes.LPCWSTR),
+                    ("lpstrTitle", wintypes.LPCWSTR), ("Flags", wintypes.DWORD), ("nFileOffset", wintypes.WORD),
+                    ("nFileExtension", wintypes.WORD), ("lpstrDefExt", wintypes.LPCWSTR), ("lCustData", wintypes.LPARAM),
+                    ("lpfnHook", ctypes.c_void_p), ("lpTemplateName", wintypes.LPCWSTR), ("pvReserved", ctypes.c_void_p),
+                    ("dwReserved", wintypes.DWORD), ("FlagsEx", wintypes.DWORD)]
+    ctypes.windll.ole32.CoInitializeEx(None, 2)
+    buf = ctypes.create_unicode_buffer(default.name, 1024)
+    flt = ctypes.create_unicode_buffer(f"{desc} (*.{ext})\0*.{ext}\0All files (*.*)\0*.*\0\0")
+    ofn = OFN()
+    ofn.lStructSize = ctypes.sizeof(OFN)
+    ofn.hwndOwner = ctypes.windll.user32.GetForegroundWindow()
+    ofn.lpstrFilter = ctypes.cast(flt, wintypes.LPCWSTR)
+    ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
+    ofn.nMaxFile = 1024
+    ofn.lpstrInitialDir = str(default.parent)
+    ofn.lpstrTitle = title
+    ofn.lpstrDefExt = ext
+    ofn.Flags = 0x2 | 0x800 | 0x80000 | 0x8  # OVERWRITEPROMPT | PATHMUSTEXIST | EXPLORER | NOCHANGEDIR
+    return buf.value if ctypes.windll.comdlg32.GetSaveFileNameW(ctypes.byref(ofn)) else None
+
+
+def api_save_dialog(_q, b):
+    """Ask where to save (native File Explorer 'Save As'). -> {path} | {cancelled} | {unsupported, suggest}"""
+    kind = b.get("kind", "3mf")
+    ext, desc, title = {"3mf": ("3mf", "3MF project", "Export 3MF"), "svg": ("svg", "SVG image", "Save SVG")}[kind]
+    name = Path(b.get("name") or f"design.{ext}").name
+    last = Path(b["last"]) if b.get("last") else None
+    folder = last.parent if last and last.parent.is_dir() else None
+    if folder is None and STATE.get("model_path") and kind == "3mf":
+        folder = Path(STATE["model_path"]).parent
+        if MODELS in folder.parents or folder == MODELS:  # imported copies live in app data: default to Downloads
+            folder = None
+    folder = folder or (Path.home() / "Downloads")
+    default = folder / name
+    try:
+        if WINDOW is not None:
+            import webview
+            mode = getattr(getattr(webview, "FileDialog", None), "SAVE", None) or webview.SAVE_DIALOG
+            r = WINDOW.create_file_dialog(mode, directory=str(folder), save_filename=name,
+                                          file_types=(f"{desc} (*.{ext})", "All files (*.*)"))
+            if not r:
+                return {"cancelled": True}
+            p = r if isinstance(r, str) else r[0]
+        elif os.name == "nt":
+            p = _win_save_dialog(title, default, ext, desc)
+            if not p:
+                return {"cancelled": True}
+        else:
+            return {"unsupported": True, "suggest": str(default)}
+    except Exception as e:
+        log.warning("save dialog failed: %s", e)
+        return {"unsupported": True, "suggest": str(default)}
+    p = Path(p)
+    if p.suffix.lower() != "." + ext:
+        p = p.with_suffix("." + ext)
+    return {"path": str(p)}
+
+
 def api_shapes(_q, b):
     """Shapes of a decal at the reference width, for the browser preview."""
     dec = b["decal"]
-    key = json.dumps([dec["kind"], dec.get("asset"), dec.get("params", {}), eng().load_slots()], sort_keys=True)
+    key = json.dumps([dec["kind"], dec.get("asset"), dec.get("params", {}), dec.get("color_mode", "match"),
+                      dec.get("strokes"), dec.get("base_w"), dec.get("base_h"), eng().load_slots()], sort_keys=True)
     with LOCK:
         if key not in SHAPE_CACHE:
             layers, fw, fh = source_layers(dec, REF_W)
             SHAPE_CACHE[key] = {"frame": [fw, fh],
                                 "layers": [{"color": c, "polys": geom_to_json(g, 0.06)} for c, g in layers]}
         return SHAPE_CACHE[key]
+
+
+def api_preview_svg(_q, b):
+    """SVG preview of a design file with a color mode (for the import dialog)."""
+    dec = {"kind": b["kind"], "asset": b["asset"], "params": b.get("params", {}), "color_mode": b.get("mode", "match")}
+    with LOCK:
+        layers, fw, fh = source_layers(dec, REF_W)
+    return {"svg": se.geom_layers_to_svg(layers, fw, fh), "colors": [c for c, _ in layers],
+            "unassigned": unassigned_colors(layers)}
+
+
+def api_split(_q, b):
+    """Break a design into its separate shapes, each a design of its own (move / resize / paint alone)."""
+    import uuid
+    from shapely import affinity
+    dec = b["decal"]
+    W = float(dec["width"])
+    with LOCK:
+        layers, _, _ = source_layers(dec, W)
+        layers = apply_fills(recolor(layers, dec), dec, W)
+    parts = []
+    for c, g in layers:
+        for p in (g.geoms if hasattr(g, "geoms") else [g]):
+            if p.geom_type == "Polygon" and p.area > 0.5:
+                parts.append((c, p))
+    if len(parts) < 2:
+        raise ValueError("This design is already a single shape.")
+    if len(parts) > 80:
+        raise ValueError(f"That would make {len(parts)} pieces - too many. Split works up to 80.")
+    parts.sort(key=lambda cp: (-cp[1].bounds[3], cp[1].bounds[0]))
+    out = []
+    a = np.radians(float(dec.get("rot", 0)))
+    for i, (c, p) in enumerate(parts):
+        x0, y0, x1, y1 = p.bounds
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        local = affinity.translate(p, -cx, -cy)
+        pw, ph = max(x1 - x0, 0.5), max(y1 - y0, 0.5)
+        svg = se.geom_layers_to_svg([(c, local)], pw, ph).encode()
+        aid = hashlib.sha1(svg).hexdigest()[:16]
+        (ASSETS / f"{aid}.svg").write_bytes(svg)
+        mx = -cx if dec.get("mirror") else cx
+        u = float(dec["u"]) + mx * np.cos(a) - cy * np.sin(a)
+        v = float(dec["v"]) + mx * np.sin(a) + cy * np.cos(a)
+        nd = {k: dec[k] for k in ("view", "rot", "mirror", "style", "depth", "fill", "floor") if k in dec}
+        nd.update(id="d" + uuid.uuid4().hex[:7], kind="svg", asset=aid, name=f'{dec.get("name", "part")} · {i + 1}',
+                  u=u, v=v, width=pw, colors={}, params={}, color_mode="keep", fills=[])
+        out.append(nd)
+    return {"decals": out}
 
 
 def api_check(_q, b):
@@ -561,6 +784,8 @@ def api_save(_q, b):
         save_project(b["project"])
     if b.get("settings"):
         write_json(SETTINGS, {**settings(), **b["settings"]})
+        if b["settings"].get("printer"):  # shared with the local agent
+            eng().save_printer(b["settings"]["printer"])
     return {"ok": True}
 
 
@@ -577,7 +802,7 @@ def api_export(_q, b):
     save_project(proj)
     with LOCK:
         m = eng()
-        notes = prepare_designs(proj, st)
+        notes = prepare_designs(proj, st, strict=True)
         path = (proj.get("export_path") or "").strip() or None
         r = m.export_3mf(path)
         r["notes"] = notes
@@ -603,6 +828,15 @@ def api_xray(_q, b):
         return ("bin", struct.pack("<I", len(head)) + head + b"".join(blobs))
 
 
+def api_ai_apps(_q, _b):
+    return {"apps": ai_apps.detect(), "manual": ai_apps.manual_config(FROZEN, CODE)}
+
+
+def api_ai_install(_q, b):
+    r = ai_apps.remove(b["id"]) if b.get("remove") else ai_apps.install(b["id"], FROZEN, CODE)
+    return {**r, "apps": ai_apps.detect()}
+
+
 def api_open_folder(_q, b):
     p = Path(b["path"])
     if os.name == "nt":
@@ -614,11 +848,13 @@ def api_open_folder(_q, b):
     return {"ok": True}
 
 
-ROUTES_GET = {"/api/state": api_state, "/api/mesh": api_mesh, "/api/view_info": api_view_info}
+ROUTES_GET = {"/api/state": api_state, "/api/mesh": api_mesh, "/api/view_info": api_view_info, "/api/ai_apps": api_ai_apps}
 ROUTES_JSON = {"/api/load_model": api_load_model, "/api/shapes": api_shapes, "/api/check": api_check,
                "/api/save": api_save, "/api/slots": api_slots, "/api/export": api_export,
                "/api/open_folder": api_open_folder, "/api/xray": api_xray, "/api/trace": api_trace,
-               "/api/save_svg": api_save_svg, "/api/rotate": api_rotate, "/api/library_remove": api_library_remove}
+               "/api/save_svg": api_save_svg, "/api/rotate": api_rotate, "/api/library_remove": api_library_remove,
+               "/api/save_dialog": api_save_dialog, "/api/preview_svg": api_preview_svg, "/api/split": api_split,
+               "/api/ai_install": api_ai_install}
 ROUTES_RAW = {"/api/asset": api_asset, "/api/upload_model": api_upload_model}
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css",
         ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -693,7 +929,35 @@ def free_port(pref=8765):
     return 0
 
 
+def _ensure_stdio():
+    """A windowed exe started by an AI app gets pipes but Python may not have attached them: attach them."""
+    import io
+    if os.name == "nt" and (sys.stdin is None or sys.stdout is None):
+        import ctypes
+        import msvcrt
+        k = ctypes.windll.kernel32
+        k.GetStdHandle.restype = ctypes.c_void_p
+        for name, std, flags, mode in (("stdin", -10, os.O_RDONLY, "rb"), ("stdout", -11, os.O_WRONLY, "wb")):
+            if getattr(sys, name) is None:
+                h = k.GetStdHandle(std)
+                if h and h != ctypes.c_void_p(-1).value:
+                    fd = msvcrt.open_osfhandle(h, flags | os.O_BINARY)
+                    setattr(sys, name, io.TextIOWrapper(io.open(fd, mode), encoding="utf-8", newline="\n",
+                                                        line_buffering=(name == "stdout")))
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w")
+
+
+def run_mcp():
+    _ensure_stdio()
+    log.info("MCP server mode (stdio), slots file: %s", os.environ.get("SD_CONFIG_FILE", "(next to sd_impl)"))
+    import shell_designer
+    shell_designer.mcp.run(transport="stdio")
+
+
 def main():
+    if "--mcp" in sys.argv:
+        return run_mcp()
     log.info("starting %s %s (frozen=%s) data=%s", APP, VERSION, FROZEN, DATA)
     st = settings()
     if st.get("last_model") and Path(st["last_model"]).is_file():
@@ -714,20 +978,52 @@ def main():
             log.info("no native window (%s) - using the browser", e)
             use_window = False
     if use_window:
+        global WINDOW
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
-            webview.create_window(APP, url, width=1520, height=960, min_size=(1100, 700))
+            WINDOW = webview.create_window(APP, url, width=1520, height=960, min_size=(1100, 700))
             webview.start()
             return
         except Exception as e:
-            log.warning("native window failed (%s) - using the browser", e)
-    if "--no-window" not in sys.argv:
+            WINDOW = None
+            log.warning("native window failed (%s) - trying an Edge app window", e)
+            if open_edge_app(url, srv):
+                return
+    elif "--browser" not in sys.argv and "--no-window" not in sys.argv and open_edge_app(url, srv, background=True):
+        pass
+    elif "--no-window" not in sys.argv:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     print("Close this window to quit.")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+
+
+def open_edge_app(url: str, srv, background: bool = False) -> bool:
+    """Open the UI as a standalone Edge app window (no tabs / address bar); quit when it closes."""
+    if os.name != "nt":
+        return False
+    import shutil
+    import subprocess
+    cands = [shutil.which("msedge"),
+             os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+             os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe")]
+    edge = next((c for c in cands if c and Path(c).is_file()), None)
+    if not edge:
+        return False
+    proc = subprocess.Popen([edge, f"--app={url}", "--window-size=1520,960", "--no-first-run",
+                             f"--user-data-dir={DATA / 'edge-profile'}"])
+    log.info("opened Edge app window")
+
+    def wait_and_quit():
+        proc.wait()
+        srv.shutdown()
+    if background:
+        threading.Thread(target=wait_and_quit, daemon=True).start()
+        return True
+    wait_and_quit()
+    return True
 
 
 if __name__ == "__main__":

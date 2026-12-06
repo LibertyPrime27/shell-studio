@@ -50,8 +50,31 @@ def load_slots() -> list[list[str]]:
         return DEFAULT_SLOTS
 
 
+def _read_config() -> dict:
+    try:
+        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
 def save_slots(slots) -> None:
-    CONFIG_FILE.write_text(json.dumps({"slots": slots}, indent=2), encoding="utf-8")
+    cfg = _read_config()  # keep other keys (printer type) - shared with Shell Studio
+    cfg["slots"] = slots
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def load_printer() -> str:
+    """Printer family the filament slots belong to: bambu (AMS), anycubic (ACE) or other."""
+    return _read_config().get("printer", "anycubic")
+
+
+def save_printer(printer: str) -> None:
+    cfg = _read_config()
+    cfg["printer"] = printer
+    cfg.setdefault("slots", load_slots())
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
 def rgb(c: str) -> np.ndarray:
@@ -431,7 +454,7 @@ def add_text(text: str, view: str = "top", center_px=None, height_mm: float = 8.
 
 
 def image_layers(path: str, width_mm: float = 40.0, colors: int = 1, color_map=None,
-                 remove_background: bool = True, threshold: int = 128, invert: bool = False):
+                 remove_background: bool = True, threshold: int = 128, invert: bool = False, snap: bool = True):
     """Image file -> [(color, geometry centered on 0,0 in mm)]."""
     from PIL import Image
     p = Path(str(path).strip().strip('"')).expanduser()
@@ -473,7 +496,8 @@ def image_layers(path: str, width_mm: float = 40.0, colors: int = 1, color_map=N
             if mask.sum() < 20:
                 continue
             c = hexcolor(color_map[rank]) if color_map and rank < len(color_map) else "#%02X%02X%02X" % tuple(pal[k])
-            c = slot_color(slot_index(c))  # only colors that are actually loaded
+            if snap:
+                c = slot_color(slot_index(c))  # only colors that are actually loaded
             merged[c] = (merged[c] | mask) if c in merged else mask
         layers += list(merged.items())
     out = []
@@ -853,8 +877,12 @@ def _set_slots(colors: list[str] | None = None, names: list[str] | None = None):
 
 
 def _get_slots():
-    """Show the filaments loaded in ACE slots 1-4."""
-    return {"slots": {f"slot {i + 1}": f"{n} {c}" for i, (n, c) in enumerate(load_slots())}}
+    """Show the loaded filaments by slot (shared with the Shell Studio app)."""
+    pr = load_printer()
+    unit = {"bambu": "AMS", "anycubic": "ACE"}.get(pr)
+    return {"printer": pr,
+            "slots": {f"slot {i + 1}" + (f" ({unit} {i // 4 + 1}-{i % 4 + 1})" if unit else ""): f"{n} {c}"
+                      for i, (n, c) in enumerate(load_slots())}}
 
 
 EXTRA: dict[str, Any] = {"set_slots": _set_slots, "get_slots": _get_slots}
@@ -1116,7 +1144,7 @@ def add_pattern(kind: str, view: str = "top", colors=None, region=None, margin_m
     return _add_design("pattern", kind, view, layers, style, depth_mm)
 
 
-def svg_layers(svg: str, width_mm: float = 40.0):
+def svg_layers(svg: str, width_mm: float = 40.0, snap: bool = True):
     """SVG markup or .svg path -> [(snapped color, geometry centered on 0,0 in mm)]."""
     import svgelements as se
     from shapely.geometry import Polygon, LineString
@@ -1154,12 +1182,14 @@ def svg_layers(svg: str, width_mm: float = 40.0):
             for pg in polys:  # even-odd: holes punch through
                 g = pg if g is None else g.symmetric_difference(pg)
             if g is not None and not g.is_empty:
-                c = _snap("#%02X%02X%02X" % (fill.red, fill.green, fill.blue))
+                c = "#%02X%02X%02X" % (fill.red, fill.green, fill.blue)
+                c = _snap(c) if snap else c
                 per_color.setdefault(c, []).append(g)
         if stroke is not None and str(stroke).lower() not in ("none", "transparent"):
             sw = max(MIN_FEATURE * 1.6, float(el.stroke_width or 1) * k)
             g = unary_union([LineString(r).buffer(sw / 2) for r in rings if len(r) >= 2])
-            c = _snap("#%02X%02X%02X" % (stroke.red, stroke.green, stroke.blue))
+            c = "#%02X%02X%02X" % (stroke.red, stroke.green, stroke.blue)
+            c = _snap(c) if snap else c
             per_color.setdefault(c, []).append(g)
     if not per_color:
         raise ToolError("[EMPTY_SVG] No filled or stroked shapes found in the SVG.")
