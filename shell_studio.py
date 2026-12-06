@@ -362,33 +362,39 @@ def exclusion(view: str, st: dict):
             parts = [g for g in [h, rims(view, st)] if g is not None]
             EXCL_CACHE[key] = unary_union(parts).buffer(gap, join_style=1) if parts else None
         elif st["rim_mode"] == "inside" and h is not None:
-            rh = rim_holes(view, st)
-            other = h.difference(rh.buffer(0.01)) if rh is not None else h
-            parts = [g for g in [other.buffer(gap, join_style=1) if not other.is_empty else None, rh] if g is not None]
-            EXCL_CACHE[key] = unary_union(parts) if parts else None
+            EXCL_CACHE[key] = h   # no gap: the top color meets the colored hole walls
         else:
             EXCL_CACHE[key] = h.buffer(gap, join_style=1) if h is not None else None
     return EXCL_CACHE[key]
 
 
 def wall_layers(layers, view: str, st: dict):
-    """'inside' rim mode: where a design reaches a rimmed hole, color a sleeve down the hole's inside wall."""
+    """'Color on and in holes': where a design reaches a hole, a solid band of its color runs straight down the
+    hole's wall (WALL_MM thick, full shell thickness) - clean vertical color instead of jagged projected color."""
     if st["hole_mode"] != "cut" or st["rim_mode"] != "inside":
         return []
-    rh = rim_holes(view, st)
+    rh = holes_raw(view)
     if rh is None:
         return []
-    ring = rh.buffer(WALL_MM, join_style=1).difference(rh)
-    steep = se.steep_wall_zone(eng(), view, rh)   # sloped walls into the hole get colored too
-    if steep is not None:
+    key = ("wallring", view)
+    ring = EXCL_CACHE.get(key)
+    if ring is None:
         from shapely.ops import unary_union
-        ring = unary_union([ring, steep.intersection(rh.buffer(4.0))]).difference(rh)
+        ring = rh.buffer(WALL_MM, join_style=1).difference(rh)
+        steep = se.steep_wall_zone(eng(), view, rh)   # sloped walls into the hole get colored too
+        if steep is not None:
+            ring = unary_union([ring, se.smooth_geom(steep.intersection(rh.buffer(4.0)), 0.25)]).difference(rh)
+        EXCL_CACHE[key] = ring
     out = []
     for c, g in layers:
         w = g.buffer(0.05).intersection(ring)
         if not w.is_empty and w.area > 0.3:
             out.append((c, w))
     return out
+
+
+def colored_style(dec) -> bool:
+    return dec.get("style", "inlay") == "inlay" or (dec.get("style") == "engrave" and dec.get("fill", True))
 
 
 def clean(g):
@@ -445,8 +451,7 @@ def prepare_designs(proj: dict, st: dict, strict: bool = False) -> list[str]:
             m_ = eng()
             layers = [(m_.slot_color(m_.slot_index(c)), g) for c, g in layers]
             notes.append(f"{label}: colors {', '.join(bad)} need repainting (shown as nearest filament)")
-        colored = dec.get("style", "inlay") == "inlay" or (dec.get("style") == "engrave" and dec.get("fill", True))
-        walls = wall_layers(layers, dec["view"], st) if colored else []
+        walls = wall_layers(layers, dec["view"], st) if colored_style(dec) else []
         if ov > 0.05:
             notes.append(f"{label}: {ov:.1f} mm² over holes" + (" was left blank" if st["hole_mode"] == "cut" else " (warn mode - kept)"))
         if not layers:
@@ -798,6 +803,9 @@ def api_check(_q, b):
                 layers = place_layers(layers, dec)
                 ex = exclusion(dec["view"], st)
                 out[dec["id"]] = {"overlap_mm2": round(sum(g.intersection(ex).area for _, g in layers), 2) if ex is not None else 0.0}
+                if st["hole_mode"] == "cut" and st["rim_mode"] == "inside" and colored_style(dec) and not dec.get("hidden"):
+                    fl, _ = decal_geometry(dec, st)
+                    out[dec["id"]]["walls"] = [{"color": c, "polys": geom_to_json(w, 0.05)} for c, w in wall_layers(fl, dec["view"], st)]
             except Exception as e:
                 out[dec["id"]] = {"error": str(e)}
     return out

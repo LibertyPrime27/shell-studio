@@ -121,15 +121,23 @@ function makeMaterial() {
   let decl = '', body = '';
   for (let i = 0; i < MAXV; i++) {
     uniforms['tex' + i] = { value: null };
+    uniforms['wtex' + i] = { value: null };
     uniforms['rect' + i] = { value: new THREE.Vector4(0, 0, 1, 1) };
     uniforms['U' + i] = { value: new THREE.Vector3(1, 0, 0) };
     uniforms['V' + i] = { value: new THREE.Vector3(0, 1, 0) };
     uniforms['D' + i] = { value: new THREE.Vector3(0, 0, -1) };
     uniforms['on' + i] = { value: 0 };
-    decl += `uniform sampler2D tex${i}; uniform vec4 rect${i}; uniform vec3 U${i}; uniform vec3 V${i}; uniform vec3 D${i}; uniform float on${i};\n`;
-    body += `if (on${i} > 0.5) { float f = dot(N, -D${i}); float k = smoothstep(0.30, 0.46, f); if (k > 0.0) {
+    decl += `uniform sampler2D tex${i}; uniform sampler2D wtex${i}; uniform vec4 rect${i}; uniform vec3 U${i}; uniform vec3 V${i}; uniform vec3 D${i}; uniform float on${i};\n`;
+    // top-facing surface: the design texture. Steep hole walls: the wall-band texture, sampled just inside the material
+    body += `if (on${i} > 0.5) { float f = dot(N, -D${i});
       vec2 t = vec2((dot(vPos, U${i}) - rect${i}.x) / rect${i}.z, (dot(vPos, V${i}) - rect${i}.y) / rect${i}.w);
-      if (t.x >= 0.0 && t.x <= 1.0 && t.y >= 0.0 && t.y <= 1.0) { vec4 s = texture2D(tex${i}, t); col = mix(col, s.rgb, s.a * k); } } }\n`;
+      if (t.x >= 0.0 && t.x <= 1.0 && t.y >= 0.0 && t.y <= 1.0) {
+        float k = smoothstep(0.30, 0.46, f);
+        if (k > 0.0) { vec4 s = texture2D(tex${i}, t); col = mix(col, s.rgb, s.a * k); }
+        if (k < 1.0 && f > -0.3) {
+          vec2 nd = vec2(dot(N, U${i}), dot(N, V${i})); float L = length(nd);
+          if (L > 0.05) { nd /= L; vec4 w = texture2D(wtex${i}, t - nd * vec2(0.35 / rect${i}.z, 0.35 / rect${i}.w)); col = mix(col, w.rgb, w.a * (1.0 - k)); }
+        } } }\n`;
   }
   return new THREE.ShaderMaterial({
     uniforms, side: THREE.DoubleSide,
@@ -276,12 +284,18 @@ async function ensureView(view, force = false) {
     tex.colorSpace = THREE.NoColorSpace;
     tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
-    vt = viewTex[view] = { canvas: c, ctx: c.getContext('2d'), tex };
+    const wc = document.createElement('canvas');   // colored hole walls ("Color on and in holes")
+    const wtex = new THREE.CanvasTexture(wc);
+    wtex.colorSpace = THREE.NoColorSpace;
+    wtex.minFilter = THREE.LinearFilter; wtex.generateMipmaps = false;
+    vt = viewTex[view] = { canvas: c, ctx: c.getContext('2d'), tex, wcanvas: wc, wctx: wc.getContext('2d'), wtex };
   }
   vt.canvas.width = W; vt.canvas.height = H;
+  vt.wcanvas.width = W; vt.wcanvas.height = H;
   Object.assign(vt, { res, u0, v0, W, H, dirty: true });
   const i = VIEWS.indexOf(view), U = material.uniforms;
   U['tex' + i].value = vt.tex;
+  U['wtex' + i].value = vt.wtex;
   U['rect' + i].value.set(u0, v0, W * res, H * res);
   U['U' + i].value.set(...info.U); U['V' + i].value.set(...info.V); U['D' + i].value.set(...info.D);
   U['on' + i].value = 1;
@@ -428,6 +442,15 @@ function drawView(view) {
   }
   for (const d of selectedAll()) if (d.view === view && !d.hidden) drawHandles(ctx, d, P, res, d.id === primaryId && selIds.size === 1);
   vt.tex.needsUpdate = true;
+  const wctx = vt.wctx;   // hole-wall bands (from the server check)
+  wctx.setTransform(1, 0, 0, 1, 0, 0); wctx.clearRect(0, 0, W, H);
+  if (settings.hole_mode === 'cut' && settings.rim_mode === 'inside') {
+    for (const d of project.decals) {
+      if (d.view !== view || d.hidden) continue;
+      for (const w of ((checks[d.id] || {}).walls || [])) { wctx.fillStyle = displayColor(d, w.color); wctx.fill(polyPath(w.polys, P), 'evenodd'); }
+    }
+  }
+  vt.wtex.needsUpdate = true;
 }
 function drawStrokesLive(ctx, d, P, res) {
   const sc = d.width / (d.base_w || 1);
@@ -1382,7 +1405,7 @@ function renderSettings() {
   $('holeHelp').textContent = settings.hole_mode === 'cut'
     ? ({ around: 'Designs run across the whole shell and leave a clean blank outline around every hole and raised rim.',
          color: 'Designs run across the whole shell and color the raised rims; only the holes are left blank.',
-         inside: 'Designs color raised rims and continue down the inside wall of those holes to the bottom edge (not under the shell). Other holes keep the gap.' }[settings.rim_mode])
+         inside: 'Color goes over raised rims and straight down the inside wall of every hole a design touches, as a solid band to the bottom edge (not under the shell).' }[settings.rim_mode])
     : 'Nothing is cut around holes - designs over a hole get a red dashed outline and a warning. Edges at holes look rougher; "Leave holes blank" is cleaner.';
 }
 async function settingChanged(refetchViews) {
@@ -1423,7 +1446,7 @@ function scheduleCheck() {
     try {
       checks = await api('/api/check', { project, settings });
       renderList(); renderProps();
-      if (settings.hole_mode === 'warn') for (const v of Object.keys(viewTex)) viewTex[v].dirty = true;
+      if (settings.hole_mode === 'warn' || settings.rim_mode === 'inside') for (const v of Object.keys(viewTex)) viewTex[v].dirty = true;
     } catch (e) { /* transient */ }
   }, 450);
 }
@@ -1534,6 +1557,7 @@ window.__studio = {
   },
   localToUV(id, x, y) { const d = project.decals.find(q => q.id === id); return toUV(d, x, y); },
   screen2(view, u, v) { return screenOfView(view, u, v); },
+  lookAt(px, py, pz, tx, ty, tz) { camera.position.set(px, py, pz); controls.target.set(tx, ty, tz); controls.update(); for (const v of Object.keys(viewTex)) viewTex[v].dirty = true; },
   holes(view = 'top') {
     const info = viewInfo[view]; if (!info || !info.hole_rims) return [];
     return info.hole_rims.map(h => { const xs = h.o.map(p => p[0]), ys = h.o.map(p => p[1]); return [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2, h.rim]; });
