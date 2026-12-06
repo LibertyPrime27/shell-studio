@@ -8,7 +8,7 @@
 AppId={{6B0E8F2C-5D7A-4C1E-9B3A-51E1A0C5D7F4}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppPublisher=Joseph Foster
+AppPublisher=LibertyPrime27
 AppPublisherURL=https://github.com/LibertyPrime27/shell-studio
 DefaultDirName={localappdata}\Programs\ShellStudio
 DefaultGroupName={#AppName}

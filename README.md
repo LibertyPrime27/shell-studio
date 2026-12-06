@@ -1,4 +1,6 @@
-# Shell Studio
+<p align="center"><img src="studio/icon.png" alt="Shell Studio logo" width="120"></p>
+
+<h1 align="center">Shell Studio</h1>
 
 **Put custom designs on 3D-printed controller shells — and any other part — then export a multi-color 3MF with every filament slot already assigned.**
 
