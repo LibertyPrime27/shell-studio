@@ -127,9 +127,9 @@ function makeMaterial() {
     uniforms['D' + i] = { value: new THREE.Vector3(0, 0, -1) };
     uniforms['on' + i] = { value: 0 };
     decl += `uniform sampler2D tex${i}; uniform vec4 rect${i}; uniform vec3 U${i}; uniform vec3 V${i}; uniform vec3 D${i}; uniform float on${i};\n`;
-    body += `if (on${i} > 0.5) { float f = dot(N, -D${i}); if (f > 0.04) {
+    body += `if (on${i} > 0.5) { float f = dot(N, -D${i}); float k = smoothstep(0.30, 0.46, f); if (k > 0.0) {
       vec2 t = vec2((dot(vPos, U${i}) - rect${i}.x) / rect${i}.z, (dot(vPos, V${i}) - rect${i}.y) / rect${i}.w);
-      if (t.x >= 0.0 && t.x <= 1.0 && t.y >= 0.0 && t.y <= 1.0) { vec4 s = texture2D(tex${i}, t); col = mix(col, s.rgb, s.a); } } }\n`;
+      if (t.x >= 0.0 && t.x <= 1.0 && t.y >= 0.0 && t.y <= 1.0) { vec4 s = texture2D(tex${i}, t); col = mix(col, s.rgb, s.a * k); } } }\n`;
   }
   return new THREE.ShaderMaterial({
     uniforms, side: THREE.DoubleSide,
@@ -1380,10 +1380,10 @@ function renderSettings() {
   $('brushSize').value = brushSize; $('sizeVal').textContent = brushSize.toFixed(1) + ' mm';
   $('depthHelp').textContent = `${settings.default_depth} mm of color = ${layersOf(settings.default_depth)} layers. More layers = stronger, more solid color.`;
   $('holeHelp').textContent = settings.hole_mode === 'cut'
-    ? ({ around: 'Designs run across the whole shell, leaving holes and their raised rims blank.',
+    ? ({ around: 'Designs run across the whole shell and leave a clean blank outline around every hole and raised rim.',
          color: 'Designs run across the whole shell and color the raised rims; only the holes are left blank.',
          inside: 'Designs color raised rims and continue down the inside wall of those holes to the bottom edge (not under the shell). Other holes keep the gap.' }[settings.rim_mode])
-    : 'Designs over a hole get a red dashed outline and a warning; nothing is removed.';
+    : 'Nothing is cut around holes - designs over a hole get a red dashed outline and a warning. Edges at holes look rougher; "Leave holes blank" is cleaner.';
 }
 async function settingChanged(refetchViews) {
   renderSettings(); saveSettings();

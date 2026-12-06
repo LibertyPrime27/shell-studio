@@ -315,13 +315,8 @@ def place_layers(layers, dec):
 
 
 def holes_raw(view: str):
-    from shapely.geometry import Polygon
     from shapely.ops import unary_union
-    sil = eng().silhouette(view)
-    if sil is None or sil.is_empty:
-        return None
-    polys = list(sil.geoms) if hasattr(sil, "geoms") else [sil]
-    hs = [Polygon(r) for p in polys for r in p.interiors]
+    hs = se.hole_list(eng(), view)   # fine grid + smoothed outlines
     return unary_union(hs) if hs else None
 
 
@@ -416,6 +411,11 @@ def decal_geometry(dec, st):
         overlap = sum(g.intersection(ex).area for _, g in layers)
         if st["hole_mode"] == "cut":
             layers = [(c, clean(g.difference(ex))) for c, g in layers]
+            layers = [(c, g) for c, g in layers if not g.is_empty]
+    if dec.get("style", "inlay") in ("inlay", "engrave"):  # no color slivers on steep walls
+        zone = se.colorable_zone(eng(), dec["view"])
+        if zone is not None:
+            layers = [(c, clean(g.intersection(zone))) for c, g in layers]
             layers = [(c, g) for c, g in layers if not g.is_empty]
     if dec.get("style") == "raised":  # raised plastic only where the surface can carry it
         zone = se.raisable_zone(eng(), dec["view"])

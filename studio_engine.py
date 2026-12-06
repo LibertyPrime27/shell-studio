@@ -58,13 +58,34 @@ def _poly_mask(g, shape, u0, v1, res):
     return mask.astype(bool)
 
 
+def smooth_geom(g, r: float = 0.3):
+    """Remove pixel stair-steps from a traced outline (close small notches, open small bumps)."""
+    if g is None or g.is_empty:
+        return g
+    g = g.buffer(r, join_style=1).buffer(-2 * r, join_style=1).buffer(r, join_style=1)
+    return g.simplify(0.03)
+
+
 def hole_list(m, view: str):
+    """Openings in the shell seen from a view, traced on a fine grid and smoothed (no stair-steps)."""
+    key = ("holes_fine", view)
+    if key in m.S["cache"]:
+        return m.S["cache"][key]
     from shapely.geometry import Polygon
-    sil = m.silhouette(view)
-    if sil is None or sil.is_empty:
-        return []
-    polys = list(sil.geoms) if hasattr(sil, "geoms") else [sil]
-    return [Polygon(r) for p in polys for r in p.interiors if Polygon(r).area > 3.0]
+    mp = surface_maps(m, view)
+    g = m._uv_grid_mask_to_geom(mp["valid"], mp["u0"], mp["v1"], mp["res"])
+    out = []
+    if g is not None:
+        polys = list(g.geoms) if hasattr(g, "geoms") else [g]
+        for p in polys:
+            for r in p.interiors:
+                h = Polygon(r)
+                if h.area > 3.0:
+                    h = smooth_geom(h, 0.3)
+                    if h is not None and not h.is_empty:
+                        out.extend(list(h.geoms) if hasattr(h, "geoms") else [h])
+    m.S["cache"][key] = out
+    return out
 
 
 def _rim_for_hole(m, mp, hole, rise: float, reach: float, force: bool = False, max_w: float = 5.0):
@@ -373,3 +394,17 @@ def detect_image_colors(m, path: str, remove_bg: bool = True, max_k: int = 6):
             order = np.argsort(-np.bincount(lab, minlength=k))
             out = [pal[i] for i in order]
     return {"count": len(out), "colors": ["#%02X%02X%02X" % tuple(int(round(x)) for x in c) for c in out]}
+
+
+def colorable_zone(m, view: str, max_slope: float = 2.2):
+    """Where projected color makes a solid printable layer: the surface faces the view at less than ~65 deg.
+    Steeper walls (hole walls, the shell's sides) would only get paper-thin slivers."""
+    key = ("colorable", view, max_slope)
+    if key in m.S["cache"]:
+        return m.S["cache"][key]
+    mp = surface_maps(m, view)
+    g = m._uv_grid_mask_to_geom(mp["valid"] & (mp["slope"] <= max_slope), mp["u0"], mp["v1"], mp["res"])
+    if g is not None:
+        g = smooth_geom(g, 0.35)
+    m.S["cache"][key] = g
+    return g
