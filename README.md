@@ -15,7 +15,8 @@ Grab **ShellStudio-Setup.exe** from [Releases](../../releases/latest) (or the zi
 ## Features
 
 - **Any shell or part** — import STL, OBJ or 3MF. A shell library remembers your parts, each with its own designs. *Auto face-up* and 90° rotate buttons fix models saved in odd orientations (including 3MFs tilted for printing).
-- **Drag & drop designs** — SVG, PNG / JPG / WEBP (traced to vector with a live preview; save the SVG), text, and 3D logos (STL / OBJ / 3MF).
+- **Projects** — *Save* keeps the shell, every design (with its images) and your settings in one `.shellproj` file. Reopen it from *Recent projects*, *Open…* or by double-clicking it, on this PC or another one. Ctrl+S / Ctrl+O.
+- **Drag & drop designs** — SVG, PNG / JPG / WEBP (traced to vector following the picture's own edges, with optional *Smooth edges* and a live preview; save the SVG), text, and 3D logos (STL / OBJ / 3MF).
 - **Finishes per design**
   - **Flat** — flush color inlay that looks printed on.
   - **Engrave** — cut into the shell, plain or with a colored floor.

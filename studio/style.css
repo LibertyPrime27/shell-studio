@@ -57,8 +57,9 @@ input[type=color] { padding: 0; width: 34px; height: 28px; }
 #decalList li.hidden .nm { opacity: .45; text-decoration: line-through; }
 #viewport { flex: 1; position: relative; min-width: 0; }
 #three { width: 100%; height: 100%; display: block; }
+#overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #emptyMsg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 15px; pointer-events: none; }
-#help { position: absolute; left: 10px; bottom: 8px; font-size: 11px; color: var(--muted); background: #15171cbb; padding: 5px 8px; border-radius: 6px; pointer-events: none; }
+#help { position: absolute; left: 10px; bottom: 8px; font-size: 11px; color: var(--muted); background: #15171cf0; padding: 5px 8px; border-radius: 6px; pointer-events: none; }
 #busy { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); background: var(--accent); color: #fff; padding: 5px 14px; border-radius: 14px; }
 #viewport.dragover::after { content: "Drop to add"; position: absolute; inset: 10px; border: 2px dashed var(--accent); border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 18px; color: var(--accent); background: #4c8dff14; pointer-events: none; }
 .colorRow { display: flex; align-items: center; gap: 8px; margin: 5px 0; }
@@ -131,3 +132,18 @@ details summary { cursor: pointer; color: var(--muted); margin: 6px 0; }
 .rotbtns { display: grid; grid-template-columns: repeat(6, 1fr); gap: 3px; margin: 2px 0 6px; }
 .rotbtns button { padding: 3px 0; font-size: 11px; }
 #viewMode button { padding: 5px 10px; }
+
+/* project */
+.projtitle { font-weight: 500; color: var(--muted); }
+.projname { font-weight: 600; margin: 0 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.projname .dot { color: var(--accent); font-size: 11px; vertical-align: 1px; }
+#recentList { list-style: none; padding: 0; margin: 6px 0 0; max-height: 260px; overflow-y: auto; }
+#recentList li { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+#recentList li:hover { background: var(--panel2); }
+#recentList li.cur { border: 1px solid var(--accent); }
+#recentList img, #recentList .noimg { width: 54px; height: 36px; object-fit: cover; border-radius: 4px; background: #000; flex: none; }
+#recentList .nm { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#recentList .nm b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#recentList .mini { padding: 0 5px; font-size: 11px; }
+.askmsg { white-space: pre-line; max-width: 420px; margin-bottom: 14px; line-height: 1.45; }
+.row.end { justify-content: flex-end; }

@@ -12,7 +12,7 @@
 </head>
 <body>
 <header>
-  <div class="brand"><img src="icon.svg" alt=""> Shell Studio</div>
+  <div class="brand"><img src="icon.svg" alt=""> Shell Studio <span id="projTitle" class="projtitle"></span></div>
   <div class="views">
     <span class="lbl">Camera</span>
     <button data-view="top">Top</button><button data-view="front">Front</button><button data-view="back">Back</button>
@@ -33,6 +33,19 @@
 
 <main>
   <aside id="left">
+    <section id="projBox">
+      <h3>Project</h3>
+      <div id="projName" class="projname"></div>
+      <div class="row wrap">
+        <button id="projNew" title="Start a new project on this shell">New</button>
+        <button id="projOpen" title="Open a saved project (Ctrl+O)">Open…</button>
+        <button id="projSave" class="primary" title="Save the shell, every design and the settings to one project file you can reopen later (Ctrl+S)">Save</button>
+        <button id="projSaveAs" title="Save a copy under a new name (Ctrl+Shift+S)">Save as…</button>
+      </div>
+      <details id="recentBox"><summary>Recent projects</summary><ul id="recentList"></ul></details>
+      <input type="file" id="projFile" accept=".shellproj" hidden>
+    </section>
+
     <section>
       <h3>Shell / part</h3>
       <div class="row"><button id="importShellBtn" class="primary">Import shell…</button><span class="muted small">STL · OBJ · 3MF</span></div>
@@ -109,6 +122,7 @@
 
   <div id="viewport">
     <canvas id="three"></canvas>
+    <canvas id="overlay"></canvas>
     <div id="toolbar" hidden>
       <div class="tools">
         <button data-tool="select" title="Select / move (V)">⬚<span>Select</span></button>
@@ -180,6 +194,10 @@
 
 <footer id="status">Ready.</footer>
 
+<dialog id="askDlg">
+  <div id="askMsg" class="askmsg"></div>
+  <div id="askBtns" class="row end"></div>
+</dialog>
 <dialog id="exportDlg">
   <h3>Exported</h3>
   <div id="exportBody"></div>

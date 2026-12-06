@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -50,6 +51,9 @@ for _d in (DATA, ASSETS, MODELS, PROJECTS):
     _d.mkdir(parents=True, exist_ok=True)
 SETTINGS = DATA / "settings.json"
 LIBRARY = DATA / "library.json"
+RECENT = DATA / "recent_projects.json"
+PROJ_EXT = "shellproj"          # Shell Studio project file: a zip with the shell, designs and settings
+PROJECT_SETTINGS = ("hole_mode", "clearance", "rim_mode", "hole_walls", "layer_height", "default_depth")
 
 logging.basicConfig(filename=str(DATA / "launch.log"), level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("studio")
@@ -512,7 +516,7 @@ def api_state(_q, _b):
     m = eng()
     mp = STATE.get("model_path")
     return {"version": VERSION, "slots": m.load_slots(), "model": mp, "project": load_project(mp),
-            "settings": {**settings(), "printer": m.load_printer()}, "library": library(),
+            "settings": {**settings(), "printer": m.load_printer()}, "library": library(), "recent": recent_projects(),
             "downloads": str(Path.home() / "Downloads"), "slot_file": str(m.CONFIG_FILE)}
 
 
@@ -689,8 +693,8 @@ def api_save_svg(_q, b):
 WINDOW = None  # the native app window (pywebview), when running as an app
 
 
-def _win_save_dialog(title: str, default: Path, ext: str, desc: str):
-    """Classic Windows 'Save As' dialog via comdlg32 (no extra packages)."""
+def _win_file_dialog(title: str, default: Path, ext: str, desc: str, save: bool = True):
+    """Classic Windows 'Save As' / 'Open' dialog via comdlg32 (no extra packages)."""
     import ctypes
     from ctypes import wintypes
 
@@ -704,7 +708,7 @@ def _win_save_dialog(title: str, default: Path, ext: str, desc: str):
                     ("lpfnHook", ctypes.c_void_p), ("lpTemplateName", wintypes.LPCWSTR), ("pvReserved", ctypes.c_void_p),
                     ("dwReserved", wintypes.DWORD), ("FlagsEx", wintypes.DWORD)]
     ctypes.windll.ole32.CoInitializeEx(None, 2)
-    buf = ctypes.create_unicode_buffer(default.name, 1024)
+    buf = ctypes.create_unicode_buffer(default.name if save else "", 1024)
     flt = ctypes.create_unicode_buffer(f"{desc} (*.{ext})\0*.{ext}\0All files (*.*)\0*.*\0\0")
     ofn = OFN()
     ofn.lStructSize = ctypes.sizeof(OFN)
@@ -712,17 +716,29 @@ def _win_save_dialog(title: str, default: Path, ext: str, desc: str):
     ofn.lpstrFilter = ctypes.cast(flt, wintypes.LPCWSTR)
     ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
     ofn.nMaxFile = 1024
-    ofn.lpstrInitialDir = str(default.parent)
+    ofn.lpstrInitialDir = str(default.parent if save else default)
     ofn.lpstrTitle = title
     ofn.lpstrDefExt = ext
-    ofn.Flags = 0x2 | 0x800 | 0x80000 | 0x8  # OVERWRITEPROMPT | PATHMUSTEXIST | EXPLORER | NOCHANGEDIR
-    return buf.value if ctypes.windll.comdlg32.GetSaveFileNameW(ctypes.byref(ofn)) else None
+    if save:
+        ofn.Flags = 0x2 | 0x800 | 0x80000 | 0x8  # OVERWRITEPROMPT | PATHMUSTEXIST | EXPLORER | NOCHANGEDIR
+        ok = ctypes.windll.comdlg32.GetSaveFileNameW(ctypes.byref(ofn))
+    else:
+        ofn.Flags = 0x1000 | 0x800 | 0x80000 | 0x8  # FILEMUSTEXIST | PATHMUSTEXIST | EXPLORER | NOCHANGEDIR
+        ok = ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn))
+    return buf.value if ok else None
+
+
+def projects_dir() -> Path:
+    """Default folder for project files: Documents\\Shell Studio."""
+    docs = Path.home() / "Documents"
+    return (docs if docs.is_dir() else Path.home()) / "Shell Studio"
 
 
 def api_save_dialog(_q, b):
     """Ask where to save (native File Explorer 'Save As'). -> {path} | {cancelled} | {unsupported, suggest}"""
     kind = b.get("kind", "3mf")
-    ext, desc, title = {"3mf": ("3mf", "3MF project", "Export 3MF"), "svg": ("svg", "SVG image", "Save SVG")}[kind]
+    ext, desc, title = {"3mf": ("3mf", "3MF project", "Export 3MF"), "svg": ("svg", "SVG image", "Save SVG"),
+                        PROJ_EXT: (PROJ_EXT, "Shell Studio project", "Save project")}[kind]
     name = Path(b.get("name") or f"design.{ext}").name
     last = Path(b["last"]) if b.get("last") else None
     folder = last.parent if last and last.parent.is_dir() else None
@@ -730,6 +746,9 @@ def api_save_dialog(_q, b):
         folder = Path(STATE["model_path"]).parent
         if MODELS in folder.parents or folder == MODELS:  # imported copies live in app data: default to Downloads
             folder = None
+    if folder is None and kind == PROJ_EXT:
+        folder = projects_dir()
+        folder.mkdir(parents=True, exist_ok=True)
     folder = folder or (Path.home() / "Downloads")
     default = folder / name
     try:
@@ -742,7 +761,7 @@ def api_save_dialog(_q, b):
                 return {"cancelled": True}
             p = r if isinstance(r, str) else r[0]
         elif os.name == "nt":
-            p = _win_save_dialog(title, default, ext, desc)
+            p = _win_file_dialog(title, default, ext, desc, save=True)
             if not p:
                 return {"cancelled": True}
         else:
@@ -754,6 +773,206 @@ def api_save_dialog(_q, b):
     if p.suffix.lower() != "." + ext:
         p = p.with_suffix("." + ext)
     return {"path": str(p)}
+
+
+# ------------------------------------------------------------------ project files (.shellproj)
+
+def recent_projects() -> list:
+    return [e for e in read_json(RECENT, []) if Path(e.get("path", "")).is_file()]
+
+
+def touch_recent(path: str, name: str, thumb: str | None = None):
+    lst = read_json(RECENT, [])
+    old = next((e for e in lst if e.get("path", "").lower() == path.lower()), {})
+    lst = [e for e in lst if e.get("path", "").lower() != path.lower()]
+    lst.insert(0, {"path": path, "name": name, "when": time.time(), "thumb": thumb or old.get("thumb")})
+    write_json(RECENT, lst[:12])
+
+
+def _set_title(name: str | None):
+    if WINDOW is not None:
+        try:
+            WINDOW.set_title(f"{name} - {APP}" if name else APP)
+        except Exception:
+            pass
+
+
+def _data_url_bytes(u: str | None) -> bytes | None:
+    import base64
+    if not u or "," not in u:
+        return None
+    try:
+        return base64.b64decode(u.split(",", 1)[1])
+    except Exception:
+        return None
+
+
+def api_project_save(_q, b):
+    """Write everything needed to resume into one .shellproj file: the shell model, every design file,
+    the designs and their colors, hole/print settings and the filament slots."""
+    import zipfile
+    proj, path = dict(b["project"]), Path(b["path"])
+    mp = STATE.get("model_path") or proj.get("model_path")
+    if not mp or not Path(mp).is_file():
+        raise ValueError("Import a shell first - a project needs a shell to decorate.")
+    if path.suffix.lower() != "." + PROJ_EXT:
+        path = path.with_suffix("." + PROJ_EXT)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    m = eng()
+    st = {**settings(), **(b.get("settings") or {})}
+    model = Path(mp)
+    body = {k: v for k, v in proj.items() if k not in ("model_path", "project_file", "dirty")}
+    manifest = {"format": "shell-studio-project", "format_version": 1, "app_version": VERSION,
+                "saved": time.strftime("%Y-%m-%d %H:%M:%S"), "name": path.stem,
+                "model": {"file": "model/" + model.name, "original_path": str(model)},
+                "project": body, "settings": {k: st[k] for k in PROJECT_SETTINGS if k in st},
+                "slots": m.load_slots(), "printer": m.load_printer(), "assets": []}
+    missing = []
+    tmp = path.with_name(path.name + ".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        z.write(model, "model/" + model.name)
+        for aid in sorted({d["asset"] for d in body.get("decals", []) if d.get("asset")}):
+            try:
+                ap = asset_path(aid)
+            except ValueError:
+                missing.append(aid)
+                continue
+            z.write(ap, "assets/" + ap.name)
+            manifest["assets"].append(ap.name)
+        prev = _data_url_bytes(b.get("thumb"))
+        if prev:
+            z.writestr("preview.jpg", prev)
+        z.writestr("project.json", json.dumps(manifest, indent=1))
+    os.replace(tmp, path)
+    touch_recent(str(path), path.stem, b.get("thumb_small"))
+    _set_title(path.stem)
+    log.info("saved project %s (%d designs)", path, len(body.get("decals", [])))
+    return {"path": str(path), "name": path.stem, "recent": recent_projects(),
+            "warnings": [f"{len(missing)} design file(s) were missing and couldn't be included."] if missing else []}
+
+
+def _open_project_file(path: Path) -> dict:
+    """Unpack a .shellproj into the app's data folder and load it."""
+    import zipfile
+    if not path.is_file():
+        raise ValueError(f"Project not found: {path}")
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        raise ValueError(f"{path.name} isn't a Shell Studio project file.")
+    with z:
+        try:
+            man = json.loads(z.read("project.json"))
+        except KeyError:
+            raise ValueError(f"{path.name} isn't a Shell Studio project file.")
+        if man.get("format") != "shell-studio-project":
+            raise ValueError(f"{path.name} isn't a Shell Studio project file.")
+        names = set(z.namelist())
+        mfile = man["model"]["file"]
+        if mfile not in names:
+            raise ValueError("The project file is damaged: its shell model is missing.")
+        raw = z.read(mfile)
+        mdir = MODELS / "projects" / hashlib.sha1(raw).hexdigest()[:12]
+        mdir.mkdir(parents=True, exist_ok=True)
+        model = mdir / Path(mfile).name
+        if not model.is_file() or model.stat().st_size != len(raw):
+            model.write_bytes(raw)
+        for n in names:
+            if n.startswith("assets/") and not n.endswith("/"):
+                dst = ASSETS / Path(n).name
+                if not dst.is_file():
+                    dst.write_bytes(z.read(n))
+        thumb = None
+        if "preview.jpg" in names:   # small picture for the recent-projects list
+            try:
+                import base64
+                from PIL import Image
+                im = Image.open(io.BytesIO(z.read("preview.jpg"))).convert("RGB")
+                im.thumbnail((160, 160))
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=75)
+                thumb = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+            except Exception:
+                pass
+    proj = {**man.get("project", {}), "model_path": str(model), "project_file": str(path), "dirty": False}
+    save_project(proj)                        # first, so the saved orientation is applied when the shell loads
+    if man.get("settings"):
+        write_json(SETTINGS, {**settings(), **{k: v for k, v in man["settings"].items() if k in PROJECT_SETTINGS}})
+    SHAPE_CACHE.clear()
+    MESH_CACHE.clear()
+    r = _open_model(str(model))
+    r.update({"project_file": str(path), "name": path.stem, "project_slots": man.get("slots"),
+              "project_printer": man.get("printer"), "settings": {**settings(), "printer": eng().load_printer()},
+              "saved": man.get("saved"), "app_version": man.get("app_version")})
+    touch_recent(str(path), path.stem, thumb)
+    _set_title(path.stem)
+    log.info("opened project %s", path)
+    return r
+
+
+def api_project_open(_q, b):
+    with LOCK:
+        r = _open_project_file(Path(b["path"]))
+    r["recent"] = recent_projects()
+    return r
+
+
+def api_project_upload(q, raw):
+    """Open a project picked in the browser (no native dialog): keep a copy, but don't save over it."""
+    name = Path(q.get("name", ["project." + PROJ_EXT])[0]).name
+    d = DATA / "opened_projects"
+    d.mkdir(exist_ok=True)
+    p = d / name
+    p.write_bytes(raw)
+    r = api_project_open({}, {"path": str(p)})
+    r["project_file"] = None            # Save asks where to put it
+    return r
+
+
+def api_project_dialog(_q, b):
+    """Native 'Open project' dialog. -> {path} | {cancelled} | {unsupported}"""
+    folder = projects_dir()
+    last = Path(b["last"]) if b.get("last") else None
+    if last and last.parent.is_dir():
+        folder = last.parent
+    try:
+        if WINDOW is not None:
+            import webview
+            mode = getattr(getattr(webview, "FileDialog", None), "OPEN", None) or webview.OPEN_DIALOG
+            r = WINDOW.create_file_dialog(mode, directory=str(folder if folder.is_dir() else Path.home()),
+                                          file_types=(f"Shell Studio project (*.{PROJ_EXT})", "All files (*.*)"))
+            if not r:
+                return {"cancelled": True}
+            return {"path": r if isinstance(r, str) else r[0]}
+        if os.name == "nt":
+            p = _win_file_dialog("Open project", folder if folder.is_dir() else Path.home(), PROJ_EXT,
+                                 "Shell Studio project", save=False)
+            return {"path": p} if p else {"cancelled": True}
+    except Exception as e:
+        log.warning("open dialog failed: %s", e)
+    return {"unsupported": True}
+
+
+def api_recent_remove(_q, b):
+    write_json(RECENT, [e for e in read_json(RECENT, []) if e.get("path", "").lower() != b["path"].lower()])
+    return {"recent": recent_projects()}
+
+
+INBOX: list = []   # projects another launch asked this window to open (double-clicked .shellproj files)
+
+
+def api_inbox(_q, b):
+    if b is not None and b.get("open"):        # POST from a second launch
+        INBOX.append(b["open"])
+        if WINDOW is not None:
+            try:
+                WINDOW.restore()
+                WINDOW.on_top = True
+                WINDOW.on_top = False
+            except Exception:
+                pass
+        return {"ok": True}
+    return {"open": INBOX.pop(0) if INBOX else None}
 
 
 def api_shapes(_q, b):
@@ -844,6 +1063,8 @@ def api_check(_q, b):
 def api_save(_q, b):
     if b.get("project"):
         save_project(b["project"])
+    if "title" in b:
+        _set_title(b["title"])
     if b.get("settings"):
         write_json(SETTINGS, {**settings(), **b["settings"]})
         if b["settings"].get("printer"):  # shared with the local agent
@@ -910,14 +1131,17 @@ def api_open_folder(_q, b):
     return {"ok": True}
 
 
-ROUTES_GET = {"/api/state": api_state, "/api/mesh": api_mesh, "/api/view_info": api_view_info, "/api/ai_apps": api_ai_apps}
+ROUTES_GET = {"/api/state": api_state, "/api/mesh": api_mesh, "/api/view_info": api_view_info, "/api/ai_apps": api_ai_apps,
+              "/api/inbox": api_inbox}
 ROUTES_JSON = {"/api/load_model": api_load_model, "/api/shapes": api_shapes, "/api/check": api_check,
                "/api/save": api_save, "/api/slots": api_slots, "/api/export": api_export,
                "/api/open_folder": api_open_folder, "/api/xray": api_xray, "/api/trace": api_trace,
                "/api/save_svg": api_save_svg, "/api/rotate": api_rotate, "/api/library_remove": api_library_remove,
                "/api/save_dialog": api_save_dialog, "/api/preview_svg": api_preview_svg, "/api/split": api_split,
-               "/api/ai_install": api_ai_install}
-ROUTES_RAW = {"/api/asset": api_asset, "/api/upload_model": api_upload_model}
+               "/api/ai_install": api_ai_install, "/api/project_save": api_project_save,
+               "/api/project_open": api_project_open, "/api/project_dialog": api_project_dialog,
+               "/api/recent_remove": api_recent_remove, "/api/inbox": api_inbox}
+ROUTES_RAW = {"/api/asset": api_asset, "/api/upload_model": api_upload_model, "/api/project_upload": api_project_upload}
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css",
         ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
         ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp", ".json": "application/json",
@@ -980,6 +1204,22 @@ class H(BaseHTTPRequestHandler):
         self._send(404, b'{"error":"no such endpoint"}')
 
 
+def hand_to_running(path: str) -> bool:
+    """If Shell Studio is already open, ask that window to open the project instead of starting a second copy."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8765/api/state", timeout=2) as r:
+            if "slots" not in json.loads(r.read()):
+                return False
+        req = urllib.request.Request("http://127.0.0.1:8765/api/inbox", json.dumps({"open": str(Path(path).resolve())}).encode(),
+                                     {"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=3).read()
+        log.info("handed %s to the running window", path)
+        return True
+    except Exception:
+        return False
+
+
 def free_port(pref=8765):
     for port in [pref] + list(range(pref + 1, pref + 30)):
         with socket.socket() as s:
@@ -1023,8 +1263,18 @@ def main():
     if "--mcp" in sys.argv:
         return run_mcp()
     log.info("starting %s %s (frozen=%s) data=%s", APP, VERSION, FROZEN, DATA)
+    proj_arg = next((a for a in sys.argv[1:] if a.lower().endswith("." + PROJ_EXT) and Path(a).is_file()), None)
+    if proj_arg and hand_to_running(proj_arg):
+        return
     st = settings()
-    if st.get("last_model") and Path(st["last_model"]).is_file():
+    if proj_arg:
+        try:
+            with LOCK:
+                _open_project_file(Path(proj_arg).resolve())
+        except Exception as e:
+            log.warning("couldn't open project %s: %s", proj_arg, e)
+            proj_arg = None
+    if not proj_arg and st.get("last_model") and Path(st["last_model"]).is_file():
         try:
             with LOCK:
                 _open_model(st["last_model"])
@@ -1045,7 +1295,9 @@ def main():
         global WINDOW
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
-            WINDOW = webview.create_window(APP, url, width=1520, height=960, min_size=(1100, 700))
+            pf = load_project(STATE.get("model_path")).get("project_file")
+            title = f"{Path(pf).stem} - {APP}" if pf else APP
+            WINDOW = webview.create_window(title, url, width=1520, height=960, min_size=(1100, 700))
             webview.start()
             return
         except Exception as e:

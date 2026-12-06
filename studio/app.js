@@ -102,6 +102,7 @@ const colorName = (hex) => {
 
 // ------------------------------------------------------------------ three.js scene
 const canvas = $('three');
+const overlay = $('overlay'), octx = overlay.getContext('2d');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.setPixelRatio(window.devicePixelRatio);
 renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
@@ -168,6 +169,8 @@ scene.add(headLight);
 function resize() {
   const r = canvas.parentElement.getBoundingClientRect();
   renderer.setSize(r.width, r.height, false);
+  const dpr = window.devicePixelRatio || 1;
+  overlay.width = Math.max(1, Math.round(r.width * dpr)); overlay.height = Math.max(1, Math.round(r.height * dpr));
   camera.aspect = r.width / Math.max(1, r.height);
   camera.updateProjectionMatrix();
 }
@@ -177,6 +180,7 @@ function frameLoop() {
   controls.update();
   headLight.position.copy(camera.position);
   renderer.render(scene, camera);
+  drawOverlay();
   requestAnimationFrame(frameLoop);
 }
 function setCamera(view) {
@@ -212,7 +216,7 @@ async function afterModelLoaded(r) {
   $('orientBox').hidden = false;
   $('toolbar').hidden = false;
   for (const d of project.decals) await guarded(() => ensureShapes(d));
-  renderSlots(); showLastExport();
+  renderSlots(); showLastExport(); renderProject();
   setCamera('top');
   resetHistory();
   markAll(); scheduleCheck(); refreshLibrary();
@@ -250,7 +254,7 @@ async function loadMeshGeometry() {
 async function rotateModel(body) {
   await guarded(async () => {
     const r = await api('/api/rotate', body);
-    project.orient = r.orient; faceView = r.face_view;
+    project.orient = r.orient; faceView = r.face_view; markDirty();
     $('modelInfo').textContent = (r.size_mm || []).join(' × ') + ' mm';
     await loadMeshGeometry(); setCamera('top'); markAll(); scheduleCheck();
     if (xrayOn) refreshXray();
@@ -443,7 +447,6 @@ function drawView(view) {
     ctx.save(); ctx.strokeStyle = settings.rim_mode === 'around' ? '#ffffff55' : '#ffd84d66'; ctx.lineWidth = Math.max(1, 0.2 / res); ctx.setLineDash([4, 4]);
     ctx.stroke(polyPath(info.rims, P)); ctx.restore();
   }
-  for (const d of selectedAll()) if (d.view === view && !d.hidden) drawHandles(ctx, d, P, res, d.id === primaryId && selIds.size === 1);
   vt.tex.needsUpdate = true;
   const wctx = vt.wctx;   // hole-wall bands (from the server check)
   wctx.setTransform(1, 0, 0, 1, 0, 0); wctx.clearRect(0, 0, W, H);
@@ -481,7 +484,6 @@ function mmPerPx() {   // size of one screen pixel at the model, in mm
   const dist = camera.position.distanceTo(controls.target);
   return 2 * dist * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, canvas.clientHeight);
 }
-function handleSize() { return Math.max(0.4, Math.min(25, 9 * mmPerPx())); }
 function rotKnob(d) { const [, h] = frameSize(d); return toUV(d, 0, h / 2 + 30 * mmPerPx()); }
 function screenOfView(view, u, v) {   // where a view point is on screen (on the surface, or the model's mid-plane)
   const info = viewInfo[view]; if (!info) return null;
@@ -497,36 +499,74 @@ function screenOfView(view, u, v) {   // where a view point is on screen (on the
   const q = p.clone().project(camera), r = canvas.getBoundingClientRect();
   return [r.left + (q.x + 1) / 2 * r.width, r.top + (1 - q.y) / 2 * r.height];
 }
-function handleAt(d, ev) {   // which handle of the selected design is under the mouse (screen-space, 14 px)
-  const near = (uv) => { const s = screenOfView(d.view, uv[0], uv[1]); return s && Math.hypot(s[0] - ev.clientX, s[1] - ev.clientY) <= 14; };
-  if (near(rotKnob(d))) return 'rotate';
-  if (framePts(d).some(near)) return 'scale';
+function handleAt(d, ev) {   // which handle of the selected design is under the mouse (the ones drawn on the overlay, 14 px)
+  if (!viewInfo[d.view]) return null;
+  const g = gizmo(d), near = (s) => Math.hypot(s[0] - ev.clientX, s[1] - ev.clientY) <= 14;
+  if (near(g.knob)) return 'rotate';
+  if (g.corners.some(near)) return 'scale';
   return null;
 }
-let camDirty = false;
-controls.addEventListener('change', () => {
-  if (!selIds.size || camDirty) return;
-  camDirty = true;
-  requestAnimationFrame(() => { camDirty = false; for (const d of selectedAll()) markView(d.view); });
-});
-function drawHandles(ctx, d, P, res, withHandles) {
-  const lw = Math.max(1.5, 0.25 / res);
-  ctx.save();
-  ctx.lineWidth = lw; ctx.strokeStyle = withHandles ? '#ffffff' : '#7fb0ff'; ctx.setLineDash([lw * 4, lw * 3]);
-  ctx.beginPath(); framePts(d).forEach(([u, v], j) => { const [x, y] = P(u, v); j ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
-  ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
-  if (withHandles && tool === 'select') {
-    const hs = handleSize() / res;
-    ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#000000';
-    for (const [u, v] of framePts(d)) { const [x, y] = P(u, v); ctx.fillRect(x - hs / 2, y - hs / 2, hs, hs); ctx.strokeRect(x - hs / 2, y - hs / 2, hs, hs); }
-    const [, h] = frameSize(d);
-    const [tx, ty] = P(...toUV(d, 0, h / 2)), [kx, ky] = P(...rotKnob(d));
-    ctx.strokeStyle = '#ffffff'; ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(kx, ky); ctx.stroke();
-    ctx.beginPath(); ctx.arc(kx, ky, hs * 0.6, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = '#000'; ctx.stroke();
-  }
-  ctx.restore();
-}
 
+// --- selection frame, resize corners and rotate knob: drawn over the 3D view (not on the shell's surface),
+//     so they stay visible and grabbable where a design hangs past the edge of the shell
+const gizmoDepthCache = new Map();
+function gizmoDepth(d) {   // the frame sits on the shell surface under the design's center (or the shell's front if it's off the shell)
+  const info = viewInfo[d.view];
+  const key = `${d.view}|${Math.round(d.u * 4)}|${Math.round(d.v * 4)}`;
+  const c = gizmoDepthCache.get(d.id);
+  if (c && (c.key === key || drag)) return c.depth;   // frozen while dragging: no jumping, no ray casts per move
+  const U = new THREE.Vector3(...info.U), V = new THREE.Vector3(...info.V), D = new THREE.Vector3(...info.D);
+  let depth = null;
+  if (mesh) {
+    const start = U.clone().multiplyScalar(d.u).add(V.clone().multiplyScalar(d.v)).addScaledVector(D, modelCenter.dot(D) - modelSize * 4);
+    const h = new THREE.Raycaster(start, D).intersectObject(mesh, false)[0];
+    if (h) depth = h.point.dot(D);
+  }
+  if (depth === null) {
+    const bb = mesh && mesh.geometry.boundingBox;
+    depth = modelCenter.dot(D);
+    if (bb) for (const x of [bb.min.x, bb.max.x]) for (const y of [bb.min.y, bb.max.y]) for (const z of [bb.min.z, bb.max.z])
+      depth = Math.min(depth, new THREE.Vector3(x, y, z).dot(D));
+  }
+  gizmoDepthCache.set(d.id, { key, depth });
+  return depth;
+}
+function gizmoScreen(info, u, v, depth) {   // view point on the frame's plane -> client coordinates [x, y, ndc z]
+  const q = new THREE.Vector3(...info.U).multiplyScalar(u).addScaledVector(new THREE.Vector3(...info.V), v)
+    .addScaledVector(new THREE.Vector3(...info.D), depth).project(camera);
+  const r = canvas.getBoundingClientRect();
+  return [r.left + (q.x + 1) / 2 * r.width, r.top + (1 - q.y) / 2 * r.height, q.z];
+}
+function gizmo(d) {
+  const info = viewInfo[d.view], depth = gizmoDepth(d), [, h] = frameSize(d);
+  return { corners: framePts(d).map(([u, v]) => gizmoScreen(info, u, v, depth)),
+           top: gizmoScreen(info, ...toUV(d, 0, h / 2), depth), knob: gizmoScreen(info, ...rotKnob(d), depth) };
+}
+function drawOverlay() {
+  octx.setTransform(1, 0, 0, 1, 0, 0);
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  if (!hasModel || xrayOn || !selIds.size) return;
+  const r = canvas.getBoundingClientRect(), dpr = overlay.width / Math.max(1, r.width);
+  octx.setTransform(dpr, 0, 0, dpr, -r.left * dpr, -r.top * dpr);   // draw in client coordinates
+  const single = selIds.size === 1;
+  for (const d of selectedAll()) {
+    if (d.hidden || !viewInfo[d.view]) continue;
+    const g = gizmo(d);
+    if ([...g.corners, g.knob].some(c => c[2] > 1)) continue;   // behind the camera
+    const withHandles = single && d.id === primaryId && tool === 'select';
+    const path = () => { octx.beginPath(); g.corners.forEach(([x, y], i) => i ? octx.lineTo(x, y) : octx.moveTo(x, y)); octx.closePath(); };
+    octx.setLineDash([]); octx.lineWidth = 3; octx.strokeStyle = 'rgba(0,0,0,0.5)'; path(); octx.stroke();
+    octx.setLineDash([6, 4]); octx.lineWidth = 1.5; octx.strokeStyle = withHandles ? '#ffffff' : '#7fb0ff'; path(); octx.stroke();
+    octx.setLineDash([]);
+    if (!withHandles) continue;
+    octx.lineWidth = 3; octx.strokeStyle = 'rgba(0,0,0,0.5)';
+    octx.beginPath(); octx.moveTo(g.top[0], g.top[1]); octx.lineTo(g.knob[0], g.knob[1]); octx.stroke();
+    octx.lineWidth = 1.5; octx.strokeStyle = '#ffffff'; octx.stroke();
+    octx.fillStyle = '#ffffff'; octx.strokeStyle = '#000000'; octx.lineWidth = 1;
+    for (const [x, y] of g.corners) { octx.fillRect(x - 5, y - 5, 10, 10); octx.strokeRect(x - 5.5, y - 5.5, 11, 11); }
+    octx.beginPath(); octx.arc(g.knob[0], g.knob[1], 6, 0, Math.PI * 2); octx.fill(); octx.stroke();
+  }
+}
 // ------------------------------------------------------------------ picking
 const ray = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
@@ -787,7 +827,7 @@ async function restore(s) {
   selIds = new Set([...selIds].filter(id => decalById(id)));
   if (!decalById(primaryId)) primaryId = [...selIds][0] || null;
   for (const d of project.decals) { await ensureView(d.view); await guarded(() => ensureShapes(d)); }
-  renderSlots(); markAll(); saveNow(); scheduleCheck();
+  renderSlots(); markAll(); markDirty(); saveNow(); scheduleCheck();
   restoring = false;
 }
 function undo() { if (history.length < 2) return status('Nothing to undo.'); future.push(history.pop()); restore(history[history.length - 1]); status('Undone.'); }
@@ -1417,7 +1457,7 @@ function renderSettings() {
     : 'Keep design whole: nothing is trimmed off at holes (designs crossing one get a red dashed outline).' + (settings.hole_walls ? ' Hole walls are colored straight down.' : '');
 }
 async function settingChanged(refetchViews) {
-  renderSettings(); saveSettings();
+  renderSettings(); saveSettings(); markDirty();
   if (refetchViews) await guarded(async () => { for (const v of Object.keys(viewInfo)) await ensureView(v, true); });
   markAll(); scheduleCheck();
   if (xrayOn) scheduleXray();
@@ -1439,6 +1479,7 @@ $('modelPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('lo
 // ------------------------------------------------------------------ save / checks
 let saveTimer = null, checkTimer = null;
 function changed() {
+  markDirty();
   recordHistory();
   clearTimeout(saveTimer);
   saveTimer = setTimeout(saveNow, 600);
@@ -1462,10 +1503,11 @@ function scheduleCheck() {
 
 // ------------------------------------------------------------------ export
 async function pickSavePath(kind, name) {   // native File Explorer 'Save As'
-  const r = await api('/api/save_dialog', { kind, name, last: kind === '3mf' ? (project.export_path || '') : (settings.last_svg || '') });
+  const last = kind === '3mf' ? (project.export_path || '') : kind === 'svg' ? (settings.last_svg || '') : (project.project_file || settings.last_project || '');
+  const r = await api('/api/save_dialog', { kind, name, last });
   if (r.path) return r.path;
   if (r.cancelled) return null;
-  const p = prompt(kind === '3mf' ? 'Save the 3MF as:' : 'Save the SVG as:', r.suggest || name);
+  const p = prompt({ '3mf': 'Save the 3MF as:', svg: 'Save the SVG as:', shellproj: 'Save the project as:' }[kind], r.suggest || name);
   return p ? p.trim().replace(/^"|"$/g, '') : null;
 }
 function showLastExport() { $('lastExport').textContent = project.export_path ? 'Last: ' + project.export_path : ''; $('lastExport').title = project.export_path || ''; }
@@ -1498,21 +1540,173 @@ $('exportBtn').onclick = () => guarded(async () => {
 $('closeDlg').onclick = () => $('exportDlg').close();
 $('showFolder').onclick = () => lastExport && api('/api/open_folder', { path: lastExport }).catch(() => {});
 
+
+// ------------------------------------------------------------------ project files (.shellproj)
+let recent = [];
+const projName = () => project.project_file ? stem(project.project_file) : 'Untitled';
+function markDirty() { if (!project.dirty) { project.dirty = true; renderProject(); } }
+function renderProject() {
+  const nm = projName();
+  $('projName').innerHTML = esc(nm) + (project.dirty && hasModel ? ' <span class="dot" title="Unsaved changes">●</span>' : '')
+    + (project.project_file ? '' : ' <span class="muted small">— not saved yet</span>');
+  $('projName').title = project.project_file || 'Save to keep this project and reopen it later';
+  $('projTitle').textContent = project.project_file ? '— ' + nm + (project.dirty ? ' ●' : '') : '';
+  document.title = (project.project_file ? nm + (project.dirty ? ' ●' : '') + ' – ' : '') + 'Shell Studio';
+  renderRecent();
+}
+const whenText = (t) => {
+  if (!t) return '';
+  const d = new Date(t * 1000), now = new Date();
+  if (d.toDateString() === now.toDateString()) return 'Today ' + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
+};
+function renderRecent() {
+  const ul = $('recentList'); ul.innerHTML = '';
+  if (!recent.length) { ul.innerHTML = '<li class="muted small">Projects you save show up here.</li>'; return; }
+  for (const e of recent) {
+    const li = document.createElement('li');
+    if (project.project_file && e.path.toLowerCase() === String(project.project_file).toLowerCase()) li.className = 'cur';
+    li.innerHTML = (e.thumb ? `<img src="${esc(e.thumb)}" alt="">` : '<span class="noimg"></span>')
+      + `<span class="nm" title="${esc(e.path)}"><b>${esc(e.name)}</b><span class="muted small">${esc(whenText(e.when))}</span></span>`
+      + '<button class="mini" title="Remove from this list (the file stays)">✕</button>';
+    li.onclick = (ev) => {
+      if (ev.target.tagName === 'BUTTON') { api('/api/recent_remove', { path: e.path }).then(r => { recent = r.recent; renderRecent(); }); return; }
+      openProject(e.path);
+    };
+    ul.appendChild(li);
+  }
+}
+function projectImages() {   // [preview for the file, small thumbnail for the recent list], framed from the top
+  const pos = camera.position.clone(), tgt = controls.target.clone();
+  if (hasModel) setCamera('top');
+  for (const v of Object.keys(viewTex)) if (viewTex[v].dirty) drawView(v);
+  renderer.render(scene, camera);
+  const src = renderer.domElement, out = [];
+  for (const w of [640, 160]) {
+    const k = Math.min(1, w / src.width), c = document.createElement('canvas');
+    c.width = Math.round(src.width * k); c.height = Math.round(src.height * k);
+    c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+    out.push(c.toDataURL('image/jpeg', w > 200 ? 0.85 : 0.75));
+  }
+  camera.position.copy(pos); controls.target.copy(tgt); controls.update();
+  return out;
+}
+function ask(message, buttons) {   // small choice dialog -> the button's label, or null (Cancel / Esc)
+  return new Promise((resolve) => {
+    const dlg = $('askDlg');
+    $('askMsg').textContent = message;
+    const row = $('askBtns'); row.innerHTML = '';
+    buttons.forEach((label, i) => {
+      const b = document.createElement('button'); b.textContent = label;
+      if (i === 0) b.className = 'primary';
+      b.onclick = () => { dlg.oncancel = null; dlg.close(); resolve(label === 'Cancel' ? null : label); };
+      row.appendChild(b);
+    });
+    dlg.oncancel = (e) => { e.preventDefault(); dlg.oncancel = null; dlg.close(); resolve(null); };
+    dlg.showModal();
+  });
+}
+async function saveProjectFile(saveAs = false) {
+  if (!hasModel) throw new Error('Import a shell first — a project is a shell plus its designs.');
+  let path = !saveAs && project.project_file;
+  if (!path) {
+    const base = project.project_file ? stem(project.project_file) + (saveAs ? ' copy' : '') : stem(project.model_path) + ' design';
+    path = await pickSavePath('shellproj', base + '.shellproj');
+    if (!path) { status('Save cancelled.'); return false; }
+  }
+  status('Saving project…');
+  const [thumb, thumb_small] = projectImages();
+  const r = await api('/api/project_save', { project, settings, path, thumb, thumb_small });
+  project.project_file = r.path; project.dirty = false;
+  settings.last_project = r.path; saveSettings();
+  saveNow();                                    // the auto-save remembers which file this is
+  recent = r.recent; renderProject();
+  status(`Saved project ${r.path}` + (r.warnings.length ? ' — ' + r.warnings.join(' ') : ''), !!r.warnings.length);
+  return true;
+}
+async function maybeSaveFirst() {   // true = go ahead
+  if (!hasModel || !project.dirty || (!project.decals.length && !project.project_file)) return true;
+  const pick = await ask(`Save changes to "${projName()}" first?`, ['Save', "Don't save", 'Cancel']);
+  if (pick === 'Save') return await saveProjectFile(false);
+  return pick === "Don't save";
+}
+const sameSlots = (a, b) => a.length === b.length && a.every((s, i) => String(s[1]).toUpperCase() === String(b[i][1]).toUpperCase());
+async function openProject(path, upload) {
+  await guarded(async () => {
+    if (!(await maybeSaveFirst())) return;
+    status('Opening project…');
+    const r = upload ? await api('/api/project_upload?name=' + encodeURIComponent(upload.name), await upload.arrayBuffer(), true)
+                     : await api('/api/project_open', { path });
+    settings = { ...settings, ...r.settings };
+    if (r.project_slots && r.project_slots.length && !sameSlots(r.project_slots, slots)) {
+      const list = r.project_slots.map((x, i) => `  ${i + 1}. ${x[0]}`).join('\n');
+      const pick = await ask(`This project was made with different filaments:\n${list}\n\nLoad them into your filament slots? (Your designs keep their colors either way — with your own slots, colors you don't have show a pink outline to repaint.)`,
+        ['Use the project\'s filaments', 'Keep my filaments']);
+      if (pick === 'Use the project\'s filaments') {
+        slots = (await api('/api/slots', { colors: r.project_slots.map(x => x[1]), names: r.project_slots.map(x => x[0]) })).slots;
+        if (r.project_printer) { settings.printer = r.project_printer; saveSettings(); }
+      }
+    }
+    recent = r.recent || recent;
+    renderSettings();
+    await afterModelLoaded(r);
+    if (r.project_file === null) project.project_file = null;   // picked in the browser: Save asks where to put it
+    project.dirty = false; saveNow(); renderProject();
+    $('recentBox').open = false;
+    status(`Opened project "${r.name}"` + (r.saved ? ` (saved ${r.saved})` : '') + '.');
+  }, 'Open project');
+}
+async function newProject() {
+  await guarded(async () => {
+    if (!hasModel) throw new Error('Import a shell first.');
+    if (!(await maybeSaveFirst())) return;
+    project.decals = []; project.project_file = null; project.export_path = '';
+    selIds = new Set(); primaryId = null; checks = {};
+    changed(); resetHistory();
+    project.dirty = false;
+    markAll(); renderList(); renderProps(); showLastExport(); renderProject();
+    api('/api/save', { project, title: null }).catch(() => {});
+    if (xrayOn) refreshXray();
+    status('New project on this shell. Add designs, then Save to keep it.');
+  });
+}
+async function pollInbox() {   // a .shellproj double-clicked while Shell Studio is open lands here
+  if (document.querySelector('dialog[open]')) return;
+  try { const r = await api('/api/inbox'); if (r.open) openProject(r.open); } catch (e) { /* server busy */ }
+}
+$('projNew').onclick = newProject;
+$('projSave').onclick = () => guarded(() => saveProjectFile(false), 'Save project');
+$('projSaveAs').onclick = () => guarded(() => saveProjectFile(true), 'Save project');
+$('projOpen').onclick = () => guarded(async () => {
+  const r = await api('/api/project_dialog', { last: project.project_file || settings.last_project || '' });
+  if (r.path) return openProject(r.path);
+  if (r.unsupported) $('projFile').click();
+}, 'Open project');
+$('projFile').onchange = () => { const f = $('projFile').files[0]; $('projFile').value = ''; if (f) openProject(null, f); };
+window.addEventListener('keydown', (e) => {   // Ctrl+S / Ctrl+Shift+S / Ctrl+O work everywhere, even while typing
+  if (!(e.ctrlKey || e.metaKey) || document.querySelector('dialog[open]')) return;
+  const k = e.key.toLowerCase();
+  if (k === 's') { e.preventDefault(); e.stopImmediatePropagation(); guarded(() => saveProjectFile(e.shiftKey), 'Save project'); }
+  else if (k === 'o') { e.preventDefault(); e.stopImmediatePropagation(); $('projOpen').click(); }
+}, true);
+
 // ------------------------------------------------------------------ boot
 (async function boot() {
   resize();
   requestAnimationFrame(frameLoop);
   const st = await api('/api/state');
-  slots = st.slots; settings = { ...settings, ...st.settings }; library = st.library;
+  slots = st.slots; settings = { ...settings, ...st.settings }; library = st.library; recent = st.recent || [];
   project = { ...project, ...(st.project || {}) };
   project.decals.forEach(normalizeDecal);
-  renderSlots(); renderSettings(); renderLibrary(); updateBase(); showLastExport(); setTool('select');
+  renderSlots(); renderSettings(); renderLibrary(); updateBase(); showLastExport(); renderProject(); setTool('select');
   [...$('viewMode').children].forEach(b => b.classList.toggle('on', b.dataset.vm === 'design'));
   renderList(); renderProps();
   if (st.model) {
     $('modelPath').value = st.model;
     await guarded(async () => afterModelLoaded({ loaded: st.model, project: st.project, bodies: [] }), 'Reopen model');
   } else if (library.length) $('libBox').open = true;
+  if (recent.length) $('recentBox').open = !st.model;
+  setInterval(pollInbox, 1500);
   if (!settings.ai_prompted) {   // first run: offer to connect AI apps that were found
     try {
       const r = await api('/api/ai_apps');
@@ -1557,6 +1751,7 @@ $('aiClose').onclick = () => $('aiDlg').close();
 // test / automation hook: screen position of a top-view point
 window.__studio = {
   get project() { return project; },
+  handles() { const d = selected(); return d && viewInfo[d.view] ? gizmo(d) : null; },
   screenOf(u, v) {
     if (!mesh) return null;
     const rc = new THREE.Raycaster(new THREE.Vector3(u, v, modelCenter.z + modelSize * 4), new THREE.Vector3(0, 0, -1));

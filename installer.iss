@@ -22,6 +22,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
+ChangesAssociations=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
@@ -29,6 +30,13 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 [Files]
 Source: "dist\ShellStudio\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 Source: "samples\*"; DestDir: "{app}\samples"; Flags: recursesubdirs ignoreversion
+
+[Registry]
+; double-clicking a .shellproj project file opens it in Shell Studio
+Root: HKA; Subkey: "Software\Classes\.shellproj"; ValueType: string; ValueName: ""; ValueData: "ShellStudio.Project"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\ShellStudio.Project"; ValueType: string; ValueName: ""; ValueData: "Shell Studio project"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\ShellStudio.Project\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\ShellStudio.exe,0"
+Root: HKA; Subkey: "Software\Classes\ShellStudio.Project\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\ShellStudio.exe"" ""%1"""
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\ShellStudio.exe"
