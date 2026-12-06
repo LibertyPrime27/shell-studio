@@ -26,7 +26,9 @@ Grab **ShellStudio-Setup.exe** from [Releases](../../releases/latest) (or the zi
 - **Paint tools** — pencil, brush, bucket, eraser and color picker on the model; split a design into parts and edit each alone; multi-select; undo/redo.
 - **AI apps (MCP)** — one click adds the Shell Studio tools to Claude Desktop, Claude Code, LM Studio / Bionic, Cursor, VS Code or Windsurf. The exe doubles as the MCP server (`ShellStudio.exe --mcp`) and shares your filament slots.
 
-![X-ray view](docs/img/xray.jpg)
+![Real 3D view](docs/img/real3d.jpg)
+
+![Import with color matching](docs/img/import.jpg)
 
 ## Run from source
 
