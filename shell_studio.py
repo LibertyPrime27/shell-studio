@@ -350,7 +350,7 @@ WALL_MM = 0.8  # thickness of the colored sleeve inside a rim's hole (2 perimete
 
 
 def walls_on(st: dict) -> bool:
-    return st.get("hole_mode", "cut") == "cut" and (bool(st.get("hole_walls")) or st.get("rim_mode") == "inside")
+    return bool(st.get("hole_walls")) or st.get("rim_mode") == "inside"
 
 
 def rims_outlined(st: dict) -> bool:

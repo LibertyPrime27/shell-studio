@@ -47,7 +47,7 @@ async function guarded(fn, label) {
 }
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const layersOf = (mm) => Math.max(1, Math.round(mm / (settings.layer_height || 0.2)));
-const wallsOn = () => settings.hole_mode === 'cut' && (settings.hole_walls || settings.rim_mode === 'inside');
+const wallsOn = () => !!settings.hole_walls || settings.rim_mode === 'inside';
 const stem = (p) => String(p || 'design').split(/[\\/]/).pop().replace(/\.[^.]+$/, '');
 const newId = () => 'd' + Math.random().toString(36).slice(2, 9);
 function slotLabel(i) {
@@ -1399,7 +1399,7 @@ function renderSettings() {
   [...$('holeMode').children].forEach(b => b.classList.toggle('on', b.dataset.mode === settings.hole_mode));
   if (settings.rim_mode === 'inside') { settings.rim_mode = 'color'; settings.hole_walls = true; }   // older setting
   [...$('rimMode').children].forEach(b => b.classList.toggle('on', b.dataset.rim === settings.rim_mode));
-  $('holeWalls').checked = !!settings.hole_walls; $('holeWalls').disabled = settings.hole_mode !== 'cut';
+  $('holeWalls').checked = !!settings.hole_walls;
   $('clearance').value = settings.clearance;
   $('layerH').value = settings.layer_height; $('defDepth').value = settings.default_depth;
   $('askFinish').checked = settings.ask_finish;
@@ -1408,7 +1408,7 @@ function renderSettings() {
   $('holeHelp').textContent = settings.hole_mode === 'cut'
     ? 'Designs keep going past the holes. ' + (settings.hole_walls ? 'At each hole the color stops cleanly at the edge and runs straight down the wall. ' : 'A clean blank gap is left around each hole. ')
       + (settings.rim_mode === 'around' ? 'Raised rims get a blank outline.' : 'Raised rims are colored.')
-    : 'Nothing is cut around holes - designs over a hole get a red dashed outline and a warning. Edges at holes look rougher; "Leave holes blank" is cleaner.';
+    : 'Nothing is trimmed around holes - designs over a hole get a red dashed outline and a warning.' + (settings.hole_walls ? ' Hole walls are still colored straight down.' : '');
 }
 async function settingChanged(refetchViews) {
   renderSettings(); saveSettings();
