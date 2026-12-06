@@ -380,6 +380,7 @@ def exclusion(view: str, st: dict):
 
 
 def wall_layers(layers, view: str, st: dict):
+    from shapely.ops import unary_union
     """'Color on and in holes': where a design reaches a hole, a solid band of its color runs straight down the
     hole's wall (WALL_MM thick, full shell thickness) - clean vertical color instead of jagged projected color."""
     if not walls_on(st):
@@ -397,14 +398,26 @@ def wall_layers(layers, view: str, st: dict):
     ring = EXCL_CACHE.get(key)
     if ring is None:
         from shapely.ops import unary_union
-        ring = rh.buffer(WALL_MM, join_style=1).difference(rh)
-        steep = se.steep_wall_zone(eng(), view, rh)   # sloped walls into the hole get colored too
+        bands = []
+        # The wall runs between these two outlines. Traced outlines come out ~0.1-0.3 mm too big (edge pixels),
+        # so the band also reaches 0.45 mm inside them - it only keeps real shell material, so nothing is added
+        # inside the hole, but the actual wall surface is always covered.
+        for narrow, wide in se.holes_through(eng(), view):
+            if not narrow.buffer(0.05).intersects(rh):
+                continue
+            bands.append(wide.buffer(WALL_MM, join_style=1).difference(narrow.buffer(-0.45, join_style=1)))
+        ring = unary_union(bands) if bands else rh.buffer(WALL_MM, join_style=1).difference(rh.buffer(-0.45, join_style=1))
+        steep = se.steep_wall_zone(eng(), view, rh)   # rounded lips / sloped walls into the hole
         if steep is not None:
-            ring = unary_union([ring, se.smooth_geom(steep.intersection(rh.buffer(4.0)), 0.25)]).difference(rh)
+            ring = unary_union([ring, steep.intersection(rh.buffer(4.0))])
+        ring = ring.buffer(0.15, join_style=1).buffer(-0.15, join_style=1)
         EXCL_CACHE[key] = ring
     out = []
+    inside = rh.buffer(0.01)
     for c, g in layers:
-        w = g.buffer(0.05).intersection(ring)
+        # the design stops at the traced outline: let it reach the inner part of the band (inside the outline) too
+        reach = unary_union([g.buffer(0.05), g.buffer(0.6, join_style=1).intersection(inside)])
+        w = reach.intersection(ring)
         if not w.is_empty and w.area > 0.3:
             out.append((c, w))
     return out

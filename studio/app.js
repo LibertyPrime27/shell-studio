@@ -133,11 +133,13 @@ function makeMaterial() {
     body += `if (on${i} > 0.5) { float f = dot(N, -D${i});
       vec2 t = vec2((dot(vPos, U${i}) - rect${i}.x) / rect${i}.z, (dot(vPos, V${i}) - rect${i}.y) / rect${i}.w);
       if (t.x >= 0.0 && t.x <= 1.0 && t.y >= 0.0 && t.y <= 1.0) {
-        float k = smoothstep(0.30, 0.46, f);
+        float k = smoothstep(0.10, 0.28, f);   // only near-vertical walls stop taking the top color (lips stay colored)
         if (k > 0.0) { vec4 s = texture2D(tex${i}, t); col = mix(col, s.rgb, s.a * k); }
         if (k < 1.0 && f > -0.3) {
           vec2 nd = vec2(dot(N, U${i}), dot(N, V${i})); float L = length(nd);
-          if (L > 0.05) { nd /= L; vec4 w = texture2D(wtex${i}, t - nd * vec2(0.35 / rect${i}.z, 0.35 / rect${i}.w)); col = mix(col, w.rgb, w.a * (1.0 - k)); }
+          if (L > 0.05) { nd /= L;
+            vec4 w0 = texture2D(wtex${i}, t), w1 = texture2D(wtex${i}, t - nd * vec2(0.35 / rect${i}.z, 0.35 / rect${i}.w));
+            vec4 w = w1.a >= w0.a ? w1 : w0; col = mix(col, w.rgb, w.a * (1.0 - k)); }
         } } }\n`;
   }
   return new THREE.ShaderMaterial({
@@ -1408,7 +1410,7 @@ function renderSettings() {
   $('holeHelp').textContent = settings.hole_mode === 'cut'
     ? 'Designs keep going past the holes. ' + (settings.hole_walls ? 'At each hole the color stops cleanly at the edge and runs straight down the wall. ' : 'A clean blank gap is left around each hole. ')
       + (settings.rim_mode === 'around' ? 'Raised rims get a blank outline.' : 'Raised rims are colored.')
-    : 'Nothing is trimmed around holes - designs over a hole get a red dashed outline and a warning.' + (settings.hole_walls ? ' Hole walls are still colored straight down.' : '');
+    : 'Keep design whole: nothing is trimmed off at holes (designs crossing one get a red dashed outline).' + (settings.hole_walls ? ' Hole walls are colored straight down.' : '');
 }
 async function settingChanged(refetchViews) {
   renderSettings(); saveSettings();

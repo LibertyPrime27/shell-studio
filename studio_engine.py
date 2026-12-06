@@ -167,11 +167,43 @@ def rim_zones(m, view: str, rise: float = 0.35, reach: float = 8.0, overrides=No
 
 
 def steep_wall_zone(m, view: str, holes_geom, reach: float = 4.0, slope: float = 1.0):
-    """Sloped walls leading into holes (seen from the view): steep surface within `reach` mm of a hole."""
+    """Sloped walls / rounded lips leading into holes (seen from the view): steep surface within `reach` mm."""
+    import cv2
     mp = surface_maps(m, view)
     near = _poly_mask(holes_geom.buffer(reach), mp["valid"].shape, mp["u0"], mp["v1"], mp["res"])
-    g = m._uv_grid_mask_to_geom(near & mp["valid"] & (mp["slope"] > slope), mp["u0"], mp["v1"], mp["res"])
-    return g
+    mask = near & mp["valid"] & (mp["slope"] > slope)
+    mask = cv2.dilate(mask.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)   # keep thin lip strips
+    return m._uv_grid_mask_to_geom(mask, mp["u0"], mp["v1"], mp["res"])
+
+
+OPPOSITE = {"top": "bottom", "bottom": "top", "front": "back", "back": "front", "left": "right", "right": "left"}
+
+
+def holes_through(m, view: str):
+    """Each opening's narrowest and widest outline through the whole shell, in this view's uv:
+    the hole seen from this side and from the opposite side (walls can be angled or undercut)."""
+    key = ("holes_through", view)
+    if key in m.S["cache"]:
+        return m.S["cache"][key]
+    from shapely import affinity
+    from shapely.ops import unary_union
+    near_side = hole_list(m, view)
+    far_view = OPPOSITE[view]
+    D, U, V = m.frame(view)
+    _, U2, V2 = m.frame(far_view)
+    a, b = float(U2 @ U), float(V2 @ U)
+    d, e = float(U2 @ V), float(V2 @ V)
+    far_side = [affinity.affine_transform(h, [a, b, d, e, 0.0, 0.0]) for h in hole_list(m, far_view)]
+    out = []
+    far_u = unary_union(far_side) if far_side else None
+    for h in near_side:
+        f = far_u.intersection(h.buffer(3.0)) if far_u is not None else None
+        if f is None or f.is_empty:
+            out.append((h, h))
+        else:
+            out.append((h.intersection(f) if h.intersects(f) else h, h.union(f)))
+    m.S["cache"][key] = out
+    return out
 
 
 # ------------------------------------------------------------------ image -> SVG
@@ -396,7 +428,7 @@ def detect_image_colors(m, path: str, remove_bg: bool = True, max_k: int = 6):
     return {"count": len(out), "colors": ["#%02X%02X%02X" % tuple(int(round(x)) for x in c) for c in out]}
 
 
-def colorable_zone(m, view: str, max_slope: float = 2.2):
+def colorable_zone(m, view: str, max_slope: float = 3.0):
     """Where projected color makes a solid printable layer: the surface faces the view at less than ~65 deg.
     Steeper walls (hole walls, the shell's sides) would only get paper-thin slivers."""
     key = ("colorable", view, max_slope)
