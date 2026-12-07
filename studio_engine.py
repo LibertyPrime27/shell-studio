@@ -387,44 +387,30 @@ def raisable_zone(m, view: str, max_slope: float = 1.0, edge: float = 0.8):
 
 def detect_image_colors(m, path: str, remove_bg: bool = True, max_k: int = 6):
     """How many distinct colors a picture's design has (background ignored) and what they are.
-    Flat artwork: counts the real colors (anti-aliasing ignored). Photos: picks k by the elbow of k-means.
+    Near-identical shades are one color; anti-aliased edges and thin lines don't add in-between colors.
     Returns {"count": k, "colors": ["#RRGGBB", ...] (most used first)}."""
+    import cv2
     from PIL import Image
     with Image.open(path) as im:
         im = im.convert("RGBA")
-        im.thumbnail((240, 240))
+        im.thumbnail((1200, 1200))
         arr = np.array(im)
-    rgb = arr[..., :3].astype(np.int32)
+    rgb = arr[..., :3]
     has_alpha = (arr[..., 3] < 250).any()
-    fg = arr[..., 3] > 127
+    fg = arr[..., 3] > 250 if has_alpha else np.ones(rgb.shape[:2], bool)
+    anchors = None
     if remove_bg and not has_alpha:
-        corners = np.stack([rgb[0, 0], rgb[0, -1], rgb[-1, 0], rgb[-1, -1], rgb[0, rgb.shape[1] // 2], rgb[-1, rgb.shape[1] // 2]])
-        fg = np.abs(rgb - np.median(corners, 0)).sum(-1) > 60
-    pix = rgb[fg].astype(np.float64)
-    if len(pix) < 20:
+        edge = np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]]).astype(np.int32)
+        bg = np.median(edge, 0)
+        fg = np.abs(rgb.astype(np.int32) - bg).sum(-1) > 60
+        anchors = [bg]
+    if fg.sum() < 20:
         return {"count": 1, "colors": []}
-    q = (pix // 24).astype(np.int64)
-    uniq, inv, counts = np.unique(q, axis=0, return_inverse=True, return_counts=True)
-    inv = inv.ravel()
-    big = np.nonzero(counts >= 0.02 * len(pix))[0]
-    if 1 <= len(big) <= max_k and counts[big].sum() >= 0.85 * len(pix):  # flat-color art
-        cols = [pix[inv == i].mean(0) for i in big[np.argsort(-counts[big])]]
-        # merge near-identical shades
-        out = []
-        for c in cols:
-            if all(np.abs(c - o).sum() > 60 for o in out):
-                out.append(c)
-    else:
-        prev, out = None, None
-        for k in range(1, max_k + 1):
-            pal, lab = m.kmeans_colors(pix, k)
-            err = float(((pix - pal[lab]) ** 2).sum(1).mean())
-            if prev is not None and err > prev * 0.6:  # not much better than k-1: stop
-                break
-            prev = err
-            order = np.argsort(-np.bincount(lab, minlength=k))
-            out = [pal[i] for i in order]
-    return {"count": len(out), "colors": ["#%02X%02X%02X" % tuple(int(round(x)) for x in c) for c in out]}
+    k3 = np.ones((3, 3), np.uint8)
+    flat = (cv2.dilate(rgb, k3).astype(np.int16) - cv2.erode(rgb, k3).astype(np.int16)).sum(-1) < 45
+    pal, w = m.image_palette(rgb[fg].astype(np.float64), flat[fg], None, max_k, anchors)
+    order = np.argsort(-w)
+    return {"count": len(pal), "colors": ["#%02X%02X%02X" % tuple(int(x) for x in pal[i]) for i in order]}
 
 
 def colorable_zone(m, view: str, max_slope: float = 3.0):

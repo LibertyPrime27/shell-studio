@@ -499,12 +499,63 @@ function screenOfView(view, u, v) {   // where a view point is on screen (on the
   const q = p.clone().project(camera), r = canvas.getBoundingClientRect();
   return [r.left + (q.x + 1) / 2 * r.width, r.top + (1 - q.y) / 2 * r.height];
 }
-function handleAt(d, ev) {   // which handle of the selected design is under the mouse (the ones drawn on the overlay, 14 px)
-  if (!viewInfo[d.view]) return null;
-  const g = gizmo(d), near = (s) => Math.hypot(s[0] - ev.clientX, s[1] - ev.clientY) <= 14;
+function handleAt(d, ev) {   // which handle of the selection is under the mouse (the ones drawn on the overlay, 14 px)
+  if (!viewInfo[d.view] || d.locked) return null;
+  const near = (s) => Math.hypot(s[0] - ev.clientX, s[1] - ev.clientY) <= 14;
+  if (selIds.size > 1) {
+    const g = groupGizmo(); if (!g) return null;
+    if (near(g.knob)) return 'grotate';
+    if (g.corners.some(near)) return 'gscale';
+    return null;
+  }
+  const g = gizmo(d);
   if (near(g.knob)) return 'rotate';
   if (g.corners.some(near)) return 'scale';
   return null;
+}
+// several designs selected: one box around all of them (same side as the last-clicked one) to resize / rotate together
+function groupSel() { const p = selected(); return p ? selectedAll().filter(d => d.view === p.view && !d.hidden && !d.locked) : []; }
+function boxOf(ds) {
+  let u0 = Infinity, v0 = Infinity, u1 = -Infinity, v1 = -Infinity;
+  for (const d of ds) for (const [u, v] of framePts(d)) { u0 = Math.min(u0, u); v0 = Math.min(v0, v); u1 = Math.max(u1, u); v1 = Math.max(v1, v); }
+  return { u0, v0, u1, v1, c: [(u0 + u1) / 2, (v0 + v1) / 2] };
+}
+function groupGizmo() {
+  const ds = groupSel(), p = selected();
+  if (ds.length < 2 || !viewInfo[p.view]) return null;
+  const b = drag && drag.box ? drag.box : boxOf(ds), info = viewInfo[p.view], depth = gizmoDepth(ds.includes(p) ? p : ds[0]);
+  const S = (u, v) => gizmoScreen(info, u, v, depth);
+  return { corners: [S(b.u0, b.v0), S(b.u1, b.v0), S(b.u1, b.v1), S(b.u0, b.v1)], top: S(b.c[0], b.v1), knob: S(b.c[0], b.v1 + 30 * mmPerPx()), box: b };
+}
+function groupScale(ds, k, c, from) {
+  ds.forEach((d, i) => { const s = from ? from[i] : { u: d.u, v: d.v, w: d.width };
+    d.width = Math.max(0.5, Math.min(1000, s.w * k)); d.u = c[0] + (s.u - c[0]) * k; d.v = c[1] + (s.v - c[1]) * k; markView(d.view); });
+}
+function groupRotate(ds, deg, c, from) {
+  const a = deg * Math.PI / 180, co = Math.cos(a), si = Math.sin(a);
+  ds.forEach((d, i) => { const s = from ? from[i] : { u: d.u, v: d.v, r: d.rot };
+    const x = s.u - c[0], y = s.v - c[1];
+    d.u = c[0] + x * co - y * si; d.v = c[1] + x * si + y * co;
+    d.rot = (((s.r + deg) % 360) + 540) % 360 - 180; markView(d.view); });
+}
+function alignSel(how) {
+  const ds = groupSel(); if (ds.length < 2) return;
+  const g = boxOf(ds);
+  for (const d of ds) {
+    const b = boxOf([d]);
+    if (how === 'l') d.u += g.u0 - b.u0; else if (how === 'r') d.u += g.u1 - b.u1; else if (how === 'h') d.u += g.c[0] - b.c[0];
+    else if (how === 't') d.v += g.v1 - b.v1; else if (how === 'b') d.v += g.v0 - b.v0; else if (how === 'v') d.v += g.c[1] - b.c[1];
+    markView(d.view);
+  }
+  changed(); renderPropsValues();
+}
+function centerSel() {
+  const ds = selIds.size > 1 ? groupSel() : selectedAll().filter(d => !d.locked); if (!ds.length) return;
+  const info = viewInfo[ds[0].view]; if (!info || !info.bounds) return;
+  const same = ds.filter(d => d.view === ds[0].view), b = boxOf(same);
+  const du = (info.bounds[0] + info.bounds[2]) / 2 - b.c[0], dv = (info.bounds[1] + info.bounds[3]) / 2 - b.c[1];
+  for (const d of same) { d.u += du; d.v += dv; markView(d.view); }
+  changed(); renderPropsValues();
 }
 
 // --- selection frame, resize corners and rotate knob: drawn over the 3D view (not on the shell's surface),
@@ -553,12 +604,24 @@ function drawOverlay() {
     if (d.hidden || !viewInfo[d.view]) continue;
     const g = gizmo(d);
     if ([...g.corners, g.knob].some(c => c[2] > 1)) continue;   // behind the camera
-    const withHandles = single && d.id === primaryId && tool === 'select';
+    const withHandles = single && d.id === primaryId && tool === 'select' && !d.locked;
     const path = () => { octx.beginPath(); g.corners.forEach(([x, y], i) => i ? octx.lineTo(x, y) : octx.moveTo(x, y)); octx.closePath(); };
     octx.setLineDash([]); octx.lineWidth = 3; octx.strokeStyle = 'rgba(0,0,0,0.5)'; path(); octx.stroke();
     octx.setLineDash([6, 4]); octx.lineWidth = 1.5; octx.strokeStyle = withHandles ? '#ffffff' : '#7fb0ff'; path(); octx.stroke();
     octx.setLineDash([]);
     if (!withHandles) continue;
+    octx.lineWidth = 3; octx.strokeStyle = 'rgba(0,0,0,0.5)';
+    octx.beginPath(); octx.moveTo(g.top[0], g.top[1]); octx.lineTo(g.knob[0], g.knob[1]); octx.stroke();
+    octx.lineWidth = 1.5; octx.strokeStyle = '#ffffff'; octx.stroke();
+    octx.fillStyle = '#ffffff'; octx.strokeStyle = '#000000'; octx.lineWidth = 1;
+    for (const [x, y] of g.corners) { octx.fillRect(x - 5, y - 5, 10, 10); octx.strokeRect(x - 5.5, y - 5.5, 11, 11); }
+    octx.beginPath(); octx.arc(g.knob[0], g.knob[1], 6, 0, Math.PI * 2); octx.fill(); octx.stroke();
+  }
+  const g = !single && tool === 'select' ? groupGizmo() : null;
+  if (g && ![...g.corners, g.knob].some(c => c[2] > 1)) {
+    const path = () => { octx.beginPath(); g.corners.forEach(([x, y], i) => i ? octx.lineTo(x, y) : octx.moveTo(x, y)); octx.closePath(); };
+    octx.setLineDash([]); octx.lineWidth = 3; octx.strokeStyle = 'rgba(0,0,0,0.5)'; path(); octx.stroke();
+    octx.lineWidth = 1.5; octx.strokeStyle = '#ffffff'; path(); octx.stroke();
     octx.lineWidth = 3; octx.strokeStyle = 'rgba(0,0,0,0.5)';
     octx.beginPath(); octx.moveTo(g.top[0], g.top[1]); octx.lineTo(g.knob[0], g.knob[1]); octx.stroke();
     octx.lineWidth = 1.5; octx.strokeStyle = '#ffffff'; octx.stroke();
@@ -627,13 +690,13 @@ canvas.addEventListener('pointerdown', (ev) => {
   if (rimEdit) { rimClick(ev); return stopEv(ev); }
   if (prim && !prim.hidden && !add) {
     const uv = uvOnPlane(prim.view);
-    let mode = selIds.size === 1 ? handleAt(prim, ev) : null;   // handles win over move
-    if (!mode && uv && selectedAll().some(d => d.view === prim.view && insideFrame(d, uv[0], uv[1]))) mode = 'move';
+    let mode = handleAt(prim, ev);   // handles win over move
+    if (!mode && uv && selectedAll().some(d => d.view === prim.view && !d.locked && insideFrame(d, uv[0], uv[1]))) mode = 'move';
     if (mode && uv) return startDrag(ev, prim, mode, uv);
   }
   const hit = hitMesh();
   if (hit) {
-    const hits = decalsAt(hit);
+    const hits = decalsAt(hit, d => !d.locked);
     if (hits.length) {
       const { d, u, v } = hits[0];
       if (add) { toggleSelect(d.id); return stopEv(ev); }
@@ -652,8 +715,14 @@ function startDrag(ev, d, mode, uv) {
   stopEv(ev);
   controls.enabled = false;
   canvas.setPointerCapture(ev.pointerId);
-  const group = mode === 'move' ? selectedAll().filter(x => x.view === d.view) : [d];
-  if (!group.includes(d)) group.push(d);
+  if (mode === 'gscale' || mode === 'grotate') {
+    const ds = groupSel(), box = boxOf(ds);
+    gizmoDepth(d);
+    drag = { d, mode, uv0: uv, ds, box, from: ds.map(x => ({ u: x.u, v: x.v, w: x.width, r: x.rot })) };
+    return;
+  }
+  const group = mode === 'move' ? selectedAll().filter(x => x.view === d.view && !x.locked) : [d];
+  if (mode !== 'move' && !group.includes(d)) group.push(d);
   drag = { d, mode, uv0: uv, start: group.map(x => ({ x, u: x.u, v: x.v })), w0: d.width, r0: d.rot, u0: d.u, v0: d.v };
 }
 canvas.addEventListener('pointermove', (ev) => {
@@ -662,7 +731,16 @@ canvas.addEventListener('pointermove', (ev) => {
   setRay(ev);
   const uv = uvOnPlane(drag.d.view); if (!uv) return;
   const d = drag.d;
-  if (drag.mode === 'move') {
+  if (drag.mode === 'gscale') {
+    const c = drag.box.c, r0 = Math.hypot(drag.uv0[0] - c[0], drag.uv0[1] - c[1]), r1 = Math.hypot(uv[0] - c[0], uv[1] - c[1]);
+    groupScale(drag.ds, Math.max(0.05, Math.min(20, r1 / Math.max(0.01, r0))), c, drag.from);
+    drag.box = boxOf(drag.ds);
+  } else if (drag.mode === 'grotate') {
+    const c = drag.box.c;
+    let deg = (Math.atan2(uv[1] - c[1], uv[0] - c[0]) - Math.atan2(drag.uv0[1] - c[1], drag.uv0[0] - c[0])) * 180 / Math.PI;
+    if (ev.shiftKey) deg = Math.round(deg / 15) * 15;
+    groupRotate(drag.ds, deg, c, drag.from);
+  } else if (drag.mode === 'move') {
     for (const s of drag.start) { s.x.u = s.u + uv[0] - drag.uv0[0]; s.x.v = s.v + uv[1] - drag.uv0[1]; }
   } else if (drag.mode === 'scale') {
     const r0 = Math.hypot(drag.uv0[0] - drag.u0, drag.uv0[1] - drag.v0), r1 = Math.hypot(uv[0] - d.u, uv[1] - d.v);
@@ -683,12 +761,12 @@ function hoverCursor(ev) {
   if (rimEdit) return 'pointer';
   if (tool !== 'select') return tool === 'eyedrop' || tool === 'bucket' ? 'cell' : 'crosshair';
   const sd = selected(); if (!sd || sd.hidden || !hasModel || xrayOn) return '';
-  const h = selIds.size === 1 ? handleAt(sd, ev) : null;
-  if (h === 'rotate') return 'grab';
-  if (h === 'scale') return 'nwse-resize';
+  const h = handleAt(sd, ev);
+  if (h === 'rotate' || h === 'grotate') return 'grab';
+  if (h === 'scale' || h === 'gscale') return 'nwse-resize';
   setRay(ev);
   const uv = uvOnPlane(sd.view); if (!uv) return '';
-  return insideFrame(sd, uv[0], uv[1]) ? 'move' : '';
+  return selectedAll().some(d => d.view === sd.view && !d.locked && insideFrame(d, uv[0], uv[1])) ? 'move' : '';
 }
 
 // --- paint tools
@@ -1097,10 +1175,33 @@ function toggleSelect(id) {
 }
 function selectAll() { selIds = new Set(project.decals.filter(d => !d.hidden).map(d => d.id)); primaryId = [...selIds].pop() || null; for (const v of Object.keys(viewTex)) viewTex[v].dirty = true; renderList(); renderProps(); }
 const finishName = (d) => ({ inlay: 'flat', raised: 'raised', engrave: d.fill ? 'engraved+color' : 'engraved', through: 'through' }[d.style]);
+function reorderSel(how) {   // 'front' | 'back' | 'up' | 'down'  (later in the list = printed on top)
+  const sel = project.decals.filter(d => selIds.has(d.id)); if (!sel.length) return;
+  const rest = project.decals.filter(d => !selIds.has(d.id));
+  if (how === 'front') project.decals = [...rest, ...sel];
+  else if (how === 'back') project.decals = [...sel, ...rest];
+  else {
+    const a = project.decals.slice(), idx = a.map((d, i) => selIds.has(d.id) ? i : -1).filter(i => i >= 0);
+    if (how === 'up') for (const i of idx.reverse()) { if (i < a.length - 1 && !selIds.has(a[i + 1].id)) [a[i], a[i + 1]] = [a[i + 1], a[i]]; }
+    else for (const i of idx) { if (i > 0 && !selIds.has(a[i - 1].id)) [a[i], a[i - 1]] = [a[i - 1], a[i]]; }
+    project.decals = a;
+  }
+  markAll(); changed();
+}
+function renameDecal(d) {
+  const li = [...$('decalList').children].find(x => x.dataset.id === d.id); if (!li) return;
+  const nm = li.querySelector('.nm'), inp = document.createElement('input');
+  inp.className = 'rename'; inp.value = d.name; nm.replaceWith(inp); inp.focus(); inp.select();
+  let done = false;
+  const commit = (ok) => { if (done) return; done = true; const v = inp.value.trim(); if (ok && v && v !== d.name) { d.name = v.slice(0, 60); changed(); } renderList(); renderProps(); };
+  inp.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') commit(true); else if (e.key === 'Escape') commit(false); };
+  inp.onblur = () => commit(true); inp.onclick = (e) => e.stopPropagation();
+}
 function renderList() {
   const ul = $('decalList'); ul.innerHTML = '';
   project.decals.forEach((d, i) => {
     const li = document.createElement('li');
+    li.dataset.id = d.id;
     li.className = (selIds.has(d.id) ? 'sel ' : '') + (d.hidden ? 'hidden' : '');
     const s = getShapes(d);
     const c = d.style === 'engrave' && !d.fill ? shade(baseColor(), 0.55) : (s && s.layers[0] ? finalColors(d, s)[0][0] : (d.kind === 'paint' && d.strokes[0] ? snap(d.strokes[0].c) : '#888'));
@@ -1108,7 +1209,8 @@ function renderList() {
     let badge = ov > 0.05 ? (settings.hole_mode === 'warn' ? '<span class="badge" title="Crosses a hole">⚠ hole</span>'
       : '<span class="badge cut" title="The part over holes is left blank">✂ holes</span>') : '';
     if (needsPaint(d).length) badge += '<span class="badge paint" title="Has colors that aren\'t loaded filaments - repaint them">🎨 repaint</span>';
-    li.innerHTML = `<span class="sw" style="background:${c}"></span><span class="nm" title="${esc(d.name)}">${esc(d.name)} <span class="muted small">· ${finishName(d)}</span></span>${badge}
+    const kind = { svg: 'SVG', image: 'image', text: 'text', mesh: '3D logo', paint: 'paint' }[d.kind] || d.kind;
+    li.innerHTML = `<span class="sw" style="background:${c}"></span><span class="nm" title="${esc(d.name)} (${kind}) — double-click to rename, right-click for more">${d.locked ? '<span class="lock">🔒</span> ' : ''}${esc(d.name)} <span class="muted small">· ${finishName(d)}</span></span>${badge}
       <button class="mini" data-a="up" title="Move under">▲</button><button class="mini" data-a="down" title="Move on top">▼</button>
       <button class="mini" data-a="hide" title="Hide / show">${d.hidden ? '◌' : '●'}</button>`;
     li.onclick = (e) => {
@@ -1116,22 +1218,39 @@ function renderList() {
       if (a === 'up' && i > 0) { [project.decals[i - 1], project.decals[i]] = [project.decals[i], project.decals[i - 1]]; changed(); markView(d.view); }
       else if (a === 'down' && i < project.decals.length - 1) { [project.decals[i + 1], project.decals[i]] = [project.decals[i], project.decals[i + 1]]; changed(); markView(d.view); }
       else if (a === 'hide') { d.hidden = !d.hidden; changed(); markView(d.view); }
+      else if (e.shiftKey && primaryId && primaryId !== d.id) {   // range from the last-clicked one
+        const j = project.decals.findIndex(x => x.id === primaryId), [lo, hi] = [Math.min(i, j), Math.max(i, j)];
+        project.decals.slice(lo, hi + 1).forEach(x => selIds.add(x.id)); primaryId = d.id;
+        for (const v of Object.keys(viewTex)) viewTex[v].dirty = true; renderProps();
+      }
       else if (e.shiftKey || e.ctrlKey || e.metaKey) toggleSelect(d.id);
       else select(d.id);
       renderList();
     };
+    li.ondblclick = (e) => { if (!(e.target.dataset && e.target.dataset.a)) renameDecal(d); };
+    li.oncontextmenu = (e) => { e.preventDefault(); if (!selIds.has(d.id)) select(d.id); else { primaryId = d.id; renderProps(); } popup(designMenu(), e.clientX, e.clientY); };
     ul.appendChild(li);
   });
-  if (!project.decals.length) ul.innerHTML = '<li class="muted">No designs yet.</li>';
+  if (!project.decals.length) ul.innerHTML = '<li class="muted">No designs yet — drag a picture or SVG onto the model, or paint on it.</li>';
+  if (hasModel) {   // the shell itself is the bottom layer
+    const li = document.createElement('li');
+    li.className = 'shellrow' + (selIds.size ? '' : ' sel');
+    li.innerHTML = `<span class="sw" style="background:${baseColor()}"></span><span class="nm" title="The imported shell / part">${esc(stem(project.model_path || 'Shell'))} <span class="muted small">· shell</span></span>`;
+    li.onclick = () => select(null);
+    li.oncontextmenu = (e) => { e.preventDefault(); select(null); popup(shellMenu(), e.clientX, e.clientY); };
+    ul.appendChild(li);
+  }
 }
 function renderProps() {
   const d = selected();
   const many = selIds.size > 1;
   $('noSel').hidden = !!d; $('props').hidden = !d;
-  if (!d) return;
+  if (!d) { renderShellPanel(); return; }
+  $('groupTools').hidden = !many;
+  $('lockBtn').textContent = selectedAll().every(x => x.locked) ? 'Unlock' : 'Lock';
   $('propTitle').textContent = many ? `${selIds.size} designs selected` : d.name;
   $('groupInfo').hidden = !many;
-  $('groupInfo').textContent = many ? 'Changes below apply to all of them. Drag any of them to move them together. Shift/Ctrl+click to add or remove.' : '';
+  $('groupInfo').textContent = many ? 'Changes below apply to all of them. Drag any of them to move them together; the corner squares and round knob resize and rotate them as one. Shift/Ctrl+click adds or removes.' : '';
   $('singleOnly').hidden = many;
   $('textField').hidden = many || d.kind !== 'text';
   if (d.kind === 'text') $('pText').value = d.params.text;
@@ -1228,11 +1347,37 @@ bindNum('pH', (d, v) => { const [w, h] = frameSize(d); d.width = Math.max(0.5, M
 bindNum('pScale', (d, v) => { d.width = Math.max(0.5, Math.min(1000, naturalW(d) * v / 100)); renderPropsValues('pScale'); });
 bindNum('pRot', (d, v) => { d.rot = v; });
 $('pUnit').onchange = () => { settings.unit = $('pUnit').value; saveSettings(); renderPropsValues(); };
-document.querySelectorAll('.rotbtns [data-r]').forEach(b => b.onclick = () => forSel(d => { d.rot = ((d.rot + +b.dataset.r) % 360 + 540) % 360 - 180; renderPropsValues(); }));
+document.querySelectorAll('.rotbtns [data-r]').forEach(b => b.onclick = () => rotateSel(+b.dataset.r));
+function rotateSel(deg) {   // one design turns in place; several turn together around their middle
+  const ds = groupSel();
+  if (selIds.size > 1 && ds.length > 1) groupRotate(ds, deg, boxOf(ds).c);
+  else for (const d of selectedAll()) { if (d.locked) continue; d.rot = ((d.rot + deg) % 360 + 540) % 360 - 180; markView(d.view); }
+  changed(); renderPropsValues();
+}
+document.querySelectorAll('#groupTools [data-gs]').forEach(b => b.onclick = () => { const ds = groupSel(); if (ds.length) { groupScale(ds, +b.dataset.gs, boxOf(ds).c); changed(); renderPropsValues(); } });
+document.querySelectorAll('#groupTools [data-al]').forEach(b => b.onclick = () => alignSel(b.dataset.al));
+$('centerBtn').onclick = centerSel;
+$('lockBtn').onclick = () => lockSel();
+function lockSel(on) {
+  const all = selectedAll(); if (!all.length) return;
+  const v = on === undefined ? !all.every(d => d.locked) : on;
+  all.forEach(d => { d.locked = v; });
+  changed(); renderList(); renderProps();
+  status(v ? 'Locked — it stays put until you unlock it (right-click or the Unlock button).' : 'Unlocked.');
+}
+function renderShellPanel() {
+  $('shellColorField').hidden = !hasModel;
+  if (!hasModel) { $('shellInfo').textContent = 'Import a shell or part to start (File menu, or drop an STL / OBJ / 3MF on the window).'; return; }
+  const bb = mesh && mesh.geometry.boundingBox;
+  const dim = bb ? [bb.max.x - bb.min.x, bb.max.y - bb.min.y, bb.max.z - bb.min.z].map(x => x.toFixed(1)).join(' × ') + ' mm' : '';
+  $('shellInfo').innerHTML = `<b>${esc(stem(project.model_path || 'Shell'))}</b><br>${dim}<br>${project.decals.length} design${project.decals.length === 1 ? '' : 's'}`;
+  slotOptions($('shellColor'), baseColor());
+}
+$('shellColor').onchange = () => { project.base_color = $('shellColor').value; renderSlots(); markAll(); changed(); };
 bindNum('pDepth', (d, v) => { d.depth = Math.max(0.2, Math.min(3, v)); }, true);
 bindNum('pFloor', (d, v) => { d.floor = Math.max(0.2, Math.min(2, v)); }, true);
 $('pDepth').addEventListener('change', renderProps); $('pFloor').addEventListener('change', renderProps);
-$('pMirror').onchange = () => { const d = selected(); d.mirror = $('pMirror').checked; markView(d.view); changed(); };
+$('pMirror').onchange = () => { forSel(d => { d.mirror = $('pMirror').checked; }); };
 $('pFill').onchange = () => { forSel(d => { d.fill = $('pFill').checked; }); renderProps(); renderList(); };
 $('pRelief').onchange = () => { const d = selected(); d.relief = $('pRelief').checked; changed(); };
 $('pView').onchange = async () => {
@@ -1300,14 +1445,21 @@ window.addEventListener('keydown', (e) => {
   let hit = true;
   switch (e.key) {
     case 'Delete': case 'Backspace': deleteSel(); return;
+    case 'F2': { const d = selected(); if (d) renameDecal(d); return; }
+    case ']': reorderSel(e.shiftKey ? 'front' : 'up'); return;
+    case '[': reorderSel(e.shiftKey ? 'back' : 'down'); return;
     case 'Escape': select(null); return;
-    case 'ArrowLeft': all.forEach(d => d.u -= step); break;
-    case 'ArrowRight': all.forEach(d => d.u += step); break;
-    case 'ArrowUp': all.forEach(d => d.v += step); break;
-    case 'ArrowDown': all.forEach(d => d.v -= step); break;
-    case 'r': case 'R': all.forEach(d => { d.rot = ((d.rot + (e.shiftKey ? -15 : 15)) % 360 + 540) % 360 - 180; }); break;
-    case '+': case '=': all.forEach(d => { d.width = Math.min(400, d.width * 1.05); }); break;
-    case '-': case '_': all.forEach(d => { d.width = Math.max(2, d.width / 1.05); }); break;
+    case 'ArrowLeft': all.forEach(d => { if (!d.locked) d.u -= step; }); break;
+    case 'ArrowRight': all.forEach(d => { if (!d.locked) d.u += step; }); break;
+    case 'ArrowUp': all.forEach(d => { if (!d.locked) d.v += step; }); break;
+    case 'ArrowDown': all.forEach(d => { if (!d.locked) d.v -= step; }); break;
+    case 'r': case 'R': e.preventDefault(); rotateSel(e.shiftKey ? -15 : 15); return;
+    case '+': case '=': case '-': case '_': {
+      const k = (e.key === '+' || e.key === '=') ? 1.05 : 1 / 1.05, ds = groupSel();
+      if (selIds.size > 1 && ds.length > 1) groupScale(ds, k, boxOf(ds).c);
+      else all.forEach(d => { if (!d.locked) d.width = Math.max(2, Math.min(400, d.width * k)); });
+      break;
+    }
     case 'd': case 'D': if (ctrl) { e.preventDefault(); duplicateSel(); return; } hit = false; break;
     default: hit = false;
   }
@@ -1547,12 +1699,10 @@ const projName = () => project.project_file ? stem(project.project_file) : 'Unti
 function markDirty() { if (!project.dirty) { project.dirty = true; renderProject(); } }
 function renderProject() {
   const nm = projName();
-  $('projName').innerHTML = esc(nm) + (project.dirty && hasModel ? ' <span class="dot" title="Unsaved changes">●</span>' : '')
-    + (project.project_file ? '' : ' <span class="muted small">— not saved yet</span>');
-  $('projName').title = project.project_file || 'Save to keep this project and reopen it later';
-  $('projTitle').textContent = project.project_file ? '— ' + nm + (project.dirty ? ' ●' : '') : '';
+  $('projTitle').innerHTML = hasModel ? esc(nm) + (project.dirty ? ' <span class="dot" title="Unsaved changes">●</span>' : '') : '';
+  $('projTitle').title = project.project_file || 'Not saved yet — File ▸ Save keeps this project so you can reopen it later';
+  $('saveBtn').classList.toggle('primary', !!project.dirty && hasModel);
   document.title = (project.project_file ? nm + (project.dirty ? ' ●' : '') + ' – ' : '') + 'Shell Studio';
-  renderRecent();
 }
 const whenText = (t) => {
   if (!t) return '';
@@ -1560,22 +1710,6 @@ const whenText = (t) => {
   if (d.toDateString() === now.toDateString()) return 'Today ' + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
 };
-function renderRecent() {
-  const ul = $('recentList'); ul.innerHTML = '';
-  if (!recent.length) { ul.innerHTML = '<li class="muted small">Projects you save show up here.</li>'; return; }
-  for (const e of recent) {
-    const li = document.createElement('li');
-    if (project.project_file && e.path.toLowerCase() === String(project.project_file).toLowerCase()) li.className = 'cur';
-    li.innerHTML = (e.thumb ? `<img src="${esc(e.thumb)}" alt="">` : '<span class="noimg"></span>')
-      + `<span class="nm" title="${esc(e.path)}"><b>${esc(e.name)}</b><span class="muted small">${esc(whenText(e.when))}</span></span>`
-      + '<button class="mini" title="Remove from this list (the file stays)">✕</button>';
-    li.onclick = (ev) => {
-      if (ev.target.tagName === 'BUTTON') { api('/api/recent_remove', { path: e.path }).then(r => { recent = r.recent; renderRecent(); }); return; }
-      openProject(e.path);
-    };
-    ul.appendChild(li);
-  }
-}
 function projectImages() {   // [preview for the file, small thumbnail for the recent list], framed from the top
   const pos = camera.position.clone(), tgt = controls.target.clone();
   if (hasModel) setCamera('top');
@@ -1620,7 +1754,7 @@ async function saveProjectFile(saveAs = false) {
   project.project_file = r.path; project.dirty = false;
   settings.last_project = r.path; saveSettings();
   saveNow();                                    // the auto-save remembers which file this is
-  recent = r.recent; renderProject();
+  recent = r.recent || recent; renderProject();
   status(`Saved project ${r.path}` + (r.warnings.length ? ' — ' + r.warnings.join(' ') : ''), !!r.warnings.length);
   return true;
 }
@@ -1652,7 +1786,6 @@ async function openProject(path, upload) {
     await afterModelLoaded(r);
     if (r.project_file === null) project.project_file = null;   // picked in the browser: Save asks where to put it
     project.dirty = false; saveNow(); renderProject();
-    $('recentBox').open = false;
     status(`Opened project "${r.name}"` + (r.saved ? ` (saved ${r.saved})` : '') + '.');
   }, 'Open project');
 }
@@ -1674,21 +1807,184 @@ async function pollInbox() {   // a .shellproj double-clicked while Shell Studio
   if (document.querySelector('dialog[open]')) return;
   try { const r = await api('/api/inbox'); if (r.open) openProject(r.open); } catch (e) { /* server busy */ }
 }
-$('projNew').onclick = newProject;
-$('projSave').onclick = () => guarded(() => saveProjectFile(false), 'Save project');
-$('projSaveAs').onclick = () => guarded(() => saveProjectFile(true), 'Save project');
-$('projOpen').onclick = () => guarded(async () => {
-  const r = await api('/api/project_dialog', { last: project.project_file || settings.last_project || '' });
-  if (r.path) return openProject(r.path);
-  if (r.unsupported) $('projFile').click();
-}, 'Open project');
+function openProjectDialog() {
+  return guarded(async () => {
+    const r = await api('/api/project_dialog', { last: project.project_file || settings.last_project || '' });
+    if (r.path) return openProject(r.path);
+    if (r.unsupported) $('projFile').click();
+  }, 'Open project');
+}
+$('saveBtn').onclick = () => guarded(() => saveProjectFile(false), 'Save project');
 $('projFile').onchange = () => { const f = $('projFile').files[0]; $('projFile').value = ''; if (f) openProject(null, f); };
 window.addEventListener('keydown', (e) => {   // Ctrl+S / Ctrl+Shift+S / Ctrl+O work everywhere, even while typing
   if (!(e.ctrlKey || e.metaKey) || document.querySelector('dialog[open]')) return;
   const k = e.key.toLowerCase();
   if (k === 's') { e.preventDefault(); e.stopImmediatePropagation(); guarded(() => saveProjectFile(e.shiftKey), 'Save project'); }
-  else if (k === 'o') { e.preventDefault(); e.stopImmediatePropagation(); $('projOpen').click(); }
+  else if (k === 'o') { e.preventDefault(); e.stopImmediatePropagation(); openProjectDialog(); }
+  else if (k === 'e') { e.preventDefault(); e.stopImmediatePropagation(); $('exportBtn').click(); }
+  else if (k === 'n' && !e.shiftKey) { e.preventDefault(); e.stopImmediatePropagation(); newProject(); }
 }, true);
+
+
+// ------------------------------------------------------------------ menus (menu bar + right-click)
+let appVersion = '';
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const MOD = isMac ? '⌘' : 'Ctrl+';
+let openMenus = [];
+function closeMenus(from = 0) { openMenus.splice(from).forEach(m => m.remove()); if (!openMenus.length) document.querySelectorAll('#menubar button.open').forEach(b => b.classList.remove('open')); }
+function popup(items, x, y, level = 0) {   // items: '-' | {hd} | {label, key, act, off, check, sw, sub}
+  closeMenus(level);
+  const m = document.createElement('div'); m.className = 'menu';
+  for (const it of items) {
+    if (!it) continue;
+    if (it === '-') { m.insertAdjacentHTML('beforeend', '<div class="sep"></div>'); continue; }
+    if (it.hd) { m.insertAdjacentHTML('beforeend', `<div class="hd">${esc(it.hd)}</div>`); continue; }
+    const el = document.createElement('div'); el.className = 'mi' + (it.off ? ' off' : '');
+    el.innerHTML = `<span class="ck">${it.check ? '✓' : (it.sw ? `<span class="sw" style="background:${it.sw}"></span>` : '')}</span><span class="lb">${esc(it.label)}</span>` +
+      (it.sub ? '<span class="key">▸</span>' : (it.key ? `<span class="key">${esc(it.key)}</span>` : ''));
+    if (it.title) el.title = it.title;
+    const openSub = () => { [...m.children].forEach(c => c.classList.remove('open')); el.classList.add('open'); const r = el.getBoundingClientRect(); popup(it.sub, r.right - 2, r.top - 4, level + 1); };
+    el.onmouseenter = () => { if (it.sub) openSub(); else { closeMenus(level + 1); [...m.children].forEach(c => c.classList.remove('open')); } };
+    el.onclick = (e) => { e.stopPropagation(); if (it.sub) return openSub(); closeMenus(); try { it.act && it.act(); } catch (err) { status(err.message, true); } };
+    m.appendChild(el);
+  }
+  document.body.appendChild(m);
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.max(4, Math.min(x, innerWidth - r.width - 6)) + 'px';
+  m.style.top = Math.max(4, Math.min(y, innerHeight - r.height - 6)) + 'px';
+  m.oncontextmenu = (e) => e.preventDefault();
+  openMenus.push(m);
+}
+window.addEventListener('pointerdown', (e) => { if (openMenus.length && !e.target.closest('.menu') && !e.target.closest('#menubar')) closeMenus(); }, true);
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && openMenus.length) { closeMenus(); e.stopPropagation(); } }, true);
+window.addEventListener('blur', () => closeMenus());
+window.addEventListener('resize', () => closeMenus());
+
+const slotItems = (cur, act) => slots.map((sl, i) => ({ label: slotName(i), sw: sl[1], check: false, key: cur && cur.toUpperCase() === sl[1].toUpperCase() ? '✓' : '', act: () => act(sl[1]) }));
+function setFinish(style, fill) {
+  forSel(d => { const was = d.style; d.style = style; if (fill !== undefined) d.fill = fill; if (was !== style) d.depth = style === 'engrave' ? 0.8 : settings.default_depth; });
+  renderProps(); renderList();
+}
+function designMenu() {
+  const all = selectedAll(), d = selected(), n = all.length, one = n === 1;
+  const s = one ? getShapes(d) : null, nParts = s ? s.layers.reduce((k, L) => k + L.polys.length, 0) : 0;
+  const every = (f) => all.every(f);
+  return [
+    { hd: one ? d.name : `${n} designs` },
+    one && { label: 'Rename…', key: 'F2', act: () => renameDecal(d) },
+    { label: 'Duplicate', key: MOD + 'D', act: duplicateSel },
+    { label: 'Delete', key: 'Del', act: deleteSel },
+    '-',
+    { label: 'Finish', sub: [
+      { label: 'Flat (flush color)', check: every(x => x.style === 'inlay'), act: () => setFinish('inlay') },
+      { label: 'Engrave', check: every(x => x.style === 'engrave' && !x.fill), act: () => setFinish('engrave', false) },
+      { label: 'Engrave + color', check: every(x => x.style === 'engrave' && x.fill), act: () => setFinish('engrave', true) },
+      { label: 'Raise', check: every(x => x.style === 'raised'), act: () => setFinish('raised') }] },
+    { label: 'Color everything', sub: slotItems(null, (c) => { for (const x of all) paintWhole(x, c); changed(); markAll(); }) },
+    { label: 'Paint on it with the brush', act: () => setTool('brush') },
+    { label: 'Recolor one shape (bucket)', act: () => setTool('bucket') },
+    '-',
+    { label: 'Order', sub: [
+      { label: 'Bring to front', key: 'Shift+]', act: () => reorderSel('front') },
+      { label: 'Bring forward', key: ']', act: () => reorderSel('up') },
+      { label: 'Send backward', key: '[', act: () => reorderSel('down') },
+      { label: 'Send to back', key: 'Shift+[', act: () => reorderSel('back') }] },
+    { label: 'Rotate', sub: [
+      { label: '90° left', act: () => rotateSel(90) }, { label: '90° right', act: () => rotateSel(-90) }, { label: '180°', act: () => rotateSel(180) },
+      { label: 'Straighten (0°)', act: () => { forSel(x => { if (!x.locked) x.rot = 0; }); renderPropsValues(); } }] },
+    { label: 'Mirror', check: every(x => x.mirror), act: () => { const v = !every(x => x.mirror); forSel(x => { x.mirror = v; }); renderProps(); } },
+    { label: 'Original size (100%)', off: !all.some(x => x.width0), act: () => { forSel(x => { if (x.width0 && !x.locked) x.width = x.width0; }); renderPropsValues(); } },
+    { label: 'Center on shell', act: centerSel },
+    n > 1 && { label: 'Align', sub: [
+      { label: 'Left edges', act: () => alignSel('l') }, { label: 'Centers (left-right)', act: () => alignSel('h') }, { label: 'Right edges', act: () => alignSel('r') },
+      '-', { label: 'Top edges', act: () => alignSel('t') }, { label: 'Centers (up-down)', act: () => alignSel('v') }, { label: 'Bottom edges', act: () => alignSel('b') }] },
+    '-',
+    { label: every(x => x.hidden) ? 'Show' : 'Hide', act: () => { const v = !every(x => x.hidden); forSel(x => { x.hidden = v; }); renderList(); } },
+    { label: every(x => x.locked) ? 'Unlock' : 'Lock (can\'t be moved)', act: () => lockSel() },
+    one && nParts > 1 && { label: `Split into ${nParts} parts`, act: () => $('splitBtn').click() },
+    one && d.kind === 'svg' && { label: 'Save as SVG…', act: () => $('saveSvgBtn').click() },
+    '-',
+    { label: 'Select all', key: MOD + 'A', act: selectAll },
+  ];
+}
+function shellMenu() {
+  return [
+    { hd: 'Shell' },
+    { label: 'Shell color', sub: slotItems(baseColor(), (c) => { project.base_color = c; renderSlots(); markAll(); changed(); }) },
+    { label: 'Auto face-up', act: () => $('autoFace').click() },
+    { label: 'Import another shell…', act: () => $('importShellBtn').click() },
+    '-',
+    { label: 'Add design file…', act: () => $('addFileBtn').click() },
+    { label: 'Add text', act: () => $('addTextBtn').click() },
+    { label: 'Paint here with the brush', act: () => setTool('brush') },
+    '-',
+    { label: 'Select all designs', key: MOD + 'A', off: !project.decals.length, act: selectAll },
+  ];
+}
+const MENUS = {
+  file: () => [
+    { label: 'New project', key: MOD + 'N', off: !hasModel, act: newProject },
+    { label: 'Open project…', key: MOD + 'O', act: openProjectDialog },
+    { label: 'Open recent', off: !recent.length, sub: recent.map(e => ({ label: e.name + (e.when ? '   ' + whenText(e.when) : ''), title: e.path, act: () => openProject(e.path) })) },
+    '-',
+    { label: 'Save', key: MOD + 'S', off: !hasModel, act: () => guarded(() => saveProjectFile(false), 'Save project') },
+    { label: 'Save as…', key: MOD + 'Shift+S', off: !hasModel, act: () => guarded(() => saveProjectFile(true), 'Save project') },
+    '-',
+    { label: 'Import shell / part…', act: () => $('importShellBtn').click() },
+    { label: 'Add design file…', off: !hasModel, act: () => $('addFileBtn').click() },
+    { label: 'Add text', off: !hasModel, act: () => $('addTextBtn').click() },
+    '-',
+    { label: 'Export 3MF for printing…', key: MOD + 'E', off: !hasModel, act: () => $('exportBtn').click() },
+    { label: 'Connect AI apps…', act: () => $('aiBtn').click() },
+  ],
+  edit: () => [
+    { label: 'Undo', key: MOD + 'Z', act: undo }, { label: 'Redo', key: MOD + 'Y', act: redo },
+    '-',
+    { label: 'Select all', key: MOD + 'A', act: selectAll },
+    { label: 'Duplicate', key: MOD + 'D', off: !selIds.size, act: duplicateSel },
+    { label: 'Delete', key: 'Del', off: !selIds.size, act: deleteSel },
+    { label: 'Lock / unlock', off: !selIds.size, act: () => lockSel() },
+    '-',
+    { hd: 'Tools' },
+    ...[['select', 'Select / move', 'V'], ['pencil', 'Pencil', 'P'], ['brush', 'Brush', 'B'], ['bucket', 'Bucket (recolor a shape)', 'G'], ['eraser', 'Eraser', 'E'], ['eyedrop', 'Pick a color', 'I']]
+      .map(([t, label, key]) => ({ label, key, check: tool === t, off: !hasModel, act: () => setTool(t) })),
+  ],
+  view: () => [
+    { label: 'Design (fast preview)', check: viewMode === 'design', act: () => setViewMode('design') },
+    { label: 'Real 3D (the printed shape)', key: '3', check: viewMode === 'real', off: !hasModel, act: () => setViewMode('real') },
+    { label: 'X-ray', key: 'X', check: viewMode === 'xray', off: !hasModel, act: () => setViewMode('xray') },
+    '-',
+    { label: 'Camera', sub: VIEWS.map(v => ({ label: v[0].toUpperCase() + v.slice(1), act: () => setCamera(v) })) },
+    '-',
+    { label: 'Show shortcut tips', check: !$('help').hidden, act: () => { $('help').hidden = !$('help').hidden; settings.show_help = !$('help').hidden; saveSettings(); } },
+  ],
+  help: () => [
+    { label: 'Keyboard shortcuts', act: () => { $('help').hidden = false; settings.show_help = true; saveSettings(); status('Shortcut tips are shown at the bottom of the 3D view.'); } },
+    { label: 'Shell Studio on GitHub', act: () => api('/api/open_url', { which: 'repo' }).catch(() => {}) },
+    { label: 'Report a problem', act: () => api('/api/open_url', { which: 'issues' }).catch(() => {}) },
+    '-',
+    { label: 'Version ' + appVersion, off: true },
+  ],
+};
+document.querySelectorAll('#menubar button').forEach(b => {
+  const open = () => { const r = b.getBoundingClientRect(); popup(MENUS[b.dataset.menu](), r.left, r.bottom + 2); b.classList.add('open'); };
+  b.onclick = (e) => { e.stopPropagation(); if (b.classList.contains('open')) closeMenus(); else open(); };
+  b.onmouseenter = () => { if (openMenus.length && !b.classList.contains('open')) open(); };
+});
+// right-click on the model (without dragging): menu for the design under the mouse, or for the shell
+let rcDown = null;
+canvas.addEventListener('pointerdown', (e) => { if (e.button === 2) rcDown = [e.clientX, e.clientY]; }, true);
+canvas.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  if (!hasModel || xrayOn || !rcDown || Math.hypot(e.clientX - rcDown[0], e.clientY - rcDown[1]) > 5) return;
+  setRay(e);
+  const hit = hitMesh(), hits = hit ? decalsAt(hit) : [];
+  if (hits.length) {
+    const d = hits[0].d;
+    if (!selIds.has(d.id)) select(d.id); else { primaryId = d.id; renderProps(); }
+    popup(designMenu(), e.clientX, e.clientY);
+  } else popup(shellMenu(), e.clientX, e.clientY);
+});
 
 // ------------------------------------------------------------------ boot
 (async function boot() {
@@ -1705,14 +2001,15 @@ window.addEventListener('keydown', (e) => {   // Ctrl+S / Ctrl+Shift+S / Ctrl+O 
     $('modelPath').value = st.model;
     await guarded(async () => afterModelLoaded({ loaded: st.model, project: st.project, bodies: [] }), 'Reopen model');
   } else if (library.length) $('libBox').open = true;
-  if (recent.length) $('recentBox').open = !st.model;
+  appVersion = st.version || '';
+  $('help').hidden = settings.show_help === false;
   setInterval(pollInbox, 1500);
   if (!settings.ai_prompted) {   // first run: offer to connect AI apps that were found
     try {
       const r = await api('/api/ai_apps');
       settings.ai_prompted = true; saveSettings();
       if (r.apps.some(a => a.found && !a.installed && !a.error)) {
-        if (document.querySelector('dialog[open]')) status('Found AI apps on this PC — click "AI apps" (top right) to connect Shell Studio\'s tools.');
+        if (document.querySelector('dialog[open]')) status('Found AI apps on this computer — click "AI apps" (top right) to connect Shell Studio\'s tools.');
         else { await showAiApps(); $('aiDlg').showModal(); }
       }
     } catch (e) { /* not important */ }
@@ -1751,7 +2048,8 @@ $('aiClose').onclick = () => $('aiDlg').close();
 // test / automation hook: screen position of a top-view point
 window.__studio = {
   get project() { return project; },
-  handles() { const d = selected(); return d && viewInfo[d.view] ? gizmo(d) : null; },
+  handles() { const d = selected(); return !d || !viewInfo[d.view] ? null : (selIds.size > 1 ? groupGizmo() : gizmo(d)); },
+  menu(name) { return MENUS[name](); }, designMenu, select, toggleSelect,
   screenOf(u, v) {
     if (!mesh) return null;
     const rc = new THREE.Raycaster(new THREE.Vector3(u, v, modelCenter.z + modelSize * 4), new THREE.Vector3(0, 0, -1));

@@ -1,7 +1,7 @@
 ; Inno Setup script - builds ShellStudio-Setup.exe from the PyInstaller folder (dist\ShellStudio)
 #define AppName "Shell Studio"
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 
 [Setup]

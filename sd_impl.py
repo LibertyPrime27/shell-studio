@@ -410,10 +410,19 @@ def place(geom, view: str, center_px, rotation_deg: float):
 
 
 def font_path(font: str) -> str | None:
-    cand = [font, os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", font)]
-    if not font.lower().endswith((".ttf", ".otf", ".ttc")):
-        cand += [c + ".ttf" for c in cand]
-    cand += ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+    """A font file for text designs: the named file, else a bold sans-serif that ships with the system."""
+    names = [font] if font.lower().endswith((".ttf", ".otf", ".ttc")) else [font, font + ".ttf"]
+    dirs = ["", os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"),
+            "/System/Library/Fonts/Supplemental", "/Library/Fonts", os.path.expanduser("~/Library/Fonts"),
+            "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/truetype/liberation"]
+    cand = [os.path.join(d, n) if d else n for n in names for d in dirs]
+    if font.lower() in ("arialbd.ttf", "arialbd", "arial bold"):
+        cand += ["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/Library/Fonts/Arial Bold.ttf"]
+    cand += ["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+             "/System/Library/Fonts/Helvetica.ttc", "/System/Library/Fonts/SFNS.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+             os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "arialbd.ttf"),
+             os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "segoeuib.ttf")]
     return next((c for c in cand if os.path.isfile(c)), None)
 
 
@@ -543,6 +552,137 @@ def _field_to_polys(M, scale_xy, offset_xy, min_area_px=2.0):
                                          ox + sx * (0.5 / fx - pad), oy + sy * (0.5 / fy - pad)])
 
 
+def _rgb_to_lab(c):
+    c = np.asarray(c, np.float64) / 255.0
+    c = np.where(c > 0.04045, ((c + 0.055) / 1.055) ** 2.4, c / 12.92)
+    xyz = c @ np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]]).T
+    xyz = xyz / np.array([0.95047, 1.0, 1.08883])
+    f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16 / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+
+
+def image_palette(pix, flat=None, k: int | None = None, max_colors: int = 6, anchors=None):
+    """The real colors of a picture's pixels (N,3) -> (palette (n,3) ints, darkest first; share of pixels per color).
+    Near-identical shades count as one color, and the in-between tones of anti-aliased edges and thin lines are
+    not colors of their own (a thin dark outline on yellow is yellow + dark, not four browns).
+    flat: bool (N,) pixels that are not on an edge. k: wanted number of colors (None = find it).
+    anchors: colors that are known but not wanted back (the removed background) - tones fading into them are blends too."""
+    pix = np.asarray(pix, np.float64)
+    if len(pix) == 0:
+        return np.zeros((0, 3), int), np.zeros(0)
+    if len(pix) > 300000:
+        idx = np.random.default_rng(0).choice(len(pix), 300000, replace=False)
+        pix, flat = pix[idx], (flat[idx] if flat is not None else None)
+    if flat is None:
+        flat = np.ones(len(pix), bool)
+    q = (pix // 8).astype(np.int64)
+    code = q[:, 0] * 1024 + q[:, 1] * 32 + q[:, 2]
+    uniq, inv, cnt = np.unique(code, return_inverse=True, return_counts=True)
+    inv = inv.ravel()
+    sums = np.stack([np.bincount(inv, pix[:, i], len(uniq)) for i in range(3)], 1)
+    fl = np.bincount(inv, flat.astype(float), len(uniq))
+    order = np.argsort(-cnt)[:400]
+    cl = []   # [sum rgb, count, flat count]
+    for i in order:   # greedy: join the first cluster within a just-noticeable step, else start one
+        if cnt[i] < max(3, 0.0004 * len(pix)) and cl:
+            break
+        c = sums[i] / cnt[i]
+        lab = _rgb_to_lab(c)
+        for e in cl:
+            if np.linalg.norm(_rgb_to_lab(e[0] / e[1]) - lab) < 11:
+                e[0] += sums[i]; e[1] += cnt[i]; e[2] += fl[i]
+                break
+        else:
+            cl.append([sums[i].copy(), float(cnt[i]), float(fl[i])])
+    cent = np.array([e[0] / e[1] for e in cl])
+    w = np.array([e[1] for e in cl]) / len(pix)
+    fshare = np.array([e[2] / e[1] for e in cl])
+    keep = list(range(len(cent)))
+    # blends: a tone lying between two other colors that has hardly any solid area of its own
+    changed = True
+    while changed and len(keep) > 1:
+        changed = False
+        for c in sorted(keep, key=lambda i: w[i]):
+            if fshare[c] > 0.6 and w[c] > 0.01:
+                continue
+            others = [cent[i] for i in keep if i != c] + [np.asarray(a, float) for a in (anchors if anchors is not None else [])]
+            hit = False
+            for ai in range(len(others)):
+                for bi in range(ai + 1, len(others)):
+                    a, b = others[ai], others[bi]
+                    ab = b - a
+                    L2 = float(ab @ ab)
+                    if L2 < 30 * 30:
+                        continue
+                    t = min(1.0, max(0.0, float((cent[c] - a) @ ab) / L2))
+                    dist = float(np.linalg.norm(cent[c] - (a + t * ab)))
+                    if dist < max(14.0, 0.16 * L2 ** 0.5):   # on the line between two colors (or right at one end)
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit or (w[c] < 0.004 and fshare[c] < 0.5):
+                keep.remove(c)
+                changed = True
+                break
+    cent, w, fshare = cent[keep], w[keep], fshare[keep]
+    # a color that only exists as thin lines never shows its true tone in the cluster mean: use its far end
+    if len(cent) > 1:
+        d = ((pix[:, None, :] - cent[None]) ** 2).sum(-1) if len(pix) * len(cent) < 4e6 else None
+        if d is None:
+            sub = pix[np.random.default_rng(1).choice(len(pix), int(4e6 // len(cent)), replace=False)]
+            d = ((sub[:, None, :] - cent[None]) ** 2).sum(-1)
+        else:
+            sub = pix
+        lab = d.argmin(1)
+        w = np.bincount(lab, minlength=len(cent)) / len(sub)
+        for i in range(len(cent)):
+            if fshare[i] < 0.5 and (lab == i).sum() > 8:
+                mine = sub[lab == i]
+                other = np.delete(cent, i, 0)
+                far = np.min(((mine[:, None, :] - other[None]) ** 2).sum(-1), 1)
+                cent[i] = mine[far >= np.quantile(far, 0.7)].mean(0)
+    n_auto = len(cent)
+    want = int(k) if k else min(n_auto, max_colors)
+    while len(cent) > max(1, want):   # too many: merge the two closest
+        L = _rgb_to_lab(cent)
+        dm = np.linalg.norm(L[:, None] - L[None], axis=-1) + np.eye(len(cent)) * 1e9
+        i, j = np.unravel_index(dm.argmin(), dm.shape)
+        cent[i] = (cent[i] * w[i] + cent[j] * w[j]) / max(1e-9, w[i] + w[j])
+        w[i] += w[j]
+        cent, w = np.delete(cent, j, 0), np.delete(w, j)
+    if len(cent) < want:              # asked for more than the picture clearly has: split by k-means
+        base = pix[flat] if flat.sum() > 50 else pix
+        cent, labk = kmeans_colors(base, min(want, max(1, len(np.unique(base.astype(np.uint8), axis=0)))))
+        w = np.bincount(labk, minlength=len(cent)) / len(base)
+    o = np.argsort(np.asarray(cent, float) @ np.array([0.299, 0.587, 0.114]))
+    return np.clip(np.round(np.asarray(cent, float)[o]), 0, 255).astype(int), np.asarray(w)[o]
+
+
+def _despeckle(stack, min_px):
+    """stack (H,W,n) memberships: specks smaller than min_px take on what surrounds them (no pinholes left behind)."""
+    import cv2
+    lab = stack.argmax(-1).astype(np.uint8)
+    bad = np.zeros(lab.shape, bool)
+    for i in range(stack.shape[-1]):
+        n, cc, stats, _ = cv2.connectedComponentsWithStats((lab == i).astype(np.uint8), connectivity=4)
+        small = np.nonzero(stats[:, cv2.CC_STAT_AREA] < min_px)[0]
+        small = small[small != 0]
+        if len(small):
+            bad |= np.isin(cc, small)
+    if not bad.any() or bad.all():
+        return stack
+    _, near = cv2.distanceTransformWithLabels(bad.astype(np.uint8), cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL)
+    ys, xs = np.nonzero(~bad)
+    lut = np.zeros((near.max() + 1, 2), np.int64)
+    lut[near[ys, xs]] = np.stack([ys, xs], 1)
+    by, bx = np.nonzero(bad)
+    src = lut[near[by, bx]]
+    out = stack.copy()
+    out[by, bx] = stack[src[:, 0], src[:, 1]]
+    return out
+
+
 def trace_bitmap(path: str, width_mm: float = 40.0, colors: int = 1, color_map=None,
                  remove_background: bool = True, threshold: int = 128, invert: bool = False,
                  snap: bool = True, smooth: float = 0.0):
@@ -572,20 +712,18 @@ def trace_bitmap(path: str, width_mm: float = 40.0, colors: int = 1, color_map=N
     flat = rng_ < 45
     fields: list[tuple[str, np.ndarray]] = []   # (color, membership field)
 
-    def palette(sample_mask, k):
-        pix = rgb[sample_mask]
-        if len(pix) < 20:
-            pix = rgb[sample_mask | (alpha > 0.5)] if has_alpha else rgb.reshape(-1, 3)
-        if len(pix) == 0:
+    def palette(sample_mask, k, anchors=None):
+        mask = sample_mask
+        if int(mask.sum()) < 20:
+            mask = (alpha > 0.5) if has_alpha else np.ones((H, W), bool)
+        if not mask.any():
             raise ToolError("[EMPTY_IMAGE] Nothing left after removing the background.")
-        if len(pix) > 200000:
-            pix = pix[np.random.default_rng(0).choice(len(pix), 200000, replace=False)]
-        pal, _ = kmeans_colors(pix.astype(float), min(k, max(1, len(np.unique(pix.astype(np.uint8), axis=0)))))
-        return pal[np.argsort(pal @ np.array([0.299, 0.587, 0.114]))]   # darkest first
+        pal, _ = image_palette(rgb[mask], flat[mask], k, anchors=anchors)
+        return pal   # darkest first
 
-    kc = colors if colors > 1 else 3          # one color: still read the edges against every color in it
+    kc = colors if colors > 1 else None       # one color: still read the edges against every color in it
     if has_alpha:
-        pal = palette((alpha > 0.98) & flat, kc)
+        pal = palette(alpha > 0.98, kc)
         Mm = _class_memberships(rgb.reshape(-1, 3), pal).reshape(H, W, -1) * alpha[..., None]
         fg_fields = [Mm[..., i] for i in range(len(pal))]
         bg_field = 1.0 - alpha
@@ -593,7 +731,7 @@ def trace_bitmap(path: str, width_mm: float = 40.0, colors: int = 1, color_map=N
         edge = np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]])
         bg = np.median(edge, 0)
         far = np.abs(rgb - bg).sum(-1) > 60
-        pal = palette(far & flat, kc)
+        pal = palette(far, kc, [bg])
         Mm = _class_memberships(rgb.reshape(-1, 3), np.vstack([bg[None], pal])).reshape(H, W, -1)
         fg_fields = [Mm[..., i + 1] for i in range(len(pal))]
         bg_field = Mm[..., 0]
@@ -603,10 +741,17 @@ def trace_bitmap(path: str, width_mm: float = 40.0, colors: int = 1, color_map=N
         pal = None
         fg_fields, bg_field = [fgf], 1.0 - fgf
     else:
-        pal = palette(flat, kc)
+        pal = palette(np.ones((H, W), bool), kc)
         Mm = _class_memberships(rgb.reshape(-1, 3), pal).reshape(H, W, -1)
         fg_fields = [Mm[..., i] for i in range(len(pal))]
         bg_field = None
+    if pal is not None and len(fg_fields) + (bg_field is not None) > 1:   # dust and JPEG specks join their surroundings
+        st = np.stack(([bg_field] if bg_field is not None else []) + fg_fields, -1)
+        st = _despeckle(st, max(4.0, (max(W, H) / 500.0) ** 2))
+        o = 1 if bg_field is not None else 0
+        if o:
+            bg_field = st[..., 0]
+        fg_fields = [st[..., i + o] for i in range(len(fg_fields))]
     if colors == 1:
         one = bg_field if invert and bg_field is not None else np.sum(fg_fields, axis=0)
         c = hexcolor(color_map[0]) if color_map else "#FFFFFF"
@@ -831,13 +976,18 @@ def relief_factor(rel: dict, u0: float, v1: float, res: float, shape) -> np.ndar
 def build():
     """Returns ([[ (name, color, mesh, kind), ...] per body], warnings)."""
     need_model()
-    key = hashlib.sha1(json.dumps([[d["id"], d["style"], d["depth"], d.get("fill", True), d.get("floor", ENGRAVE_FLOOR)]
+    key = hashlib.sha1(json.dumps([[d["id"], d.get("ckey"), d["style"], d["depth"], d.get("fill", True), d.get("floor", ENGRAVE_FLOOR)]
                                    for d in S["designs"]] + [S["base_color"], load_slots()]).encode()).hexdigest()
     if S["cache"].get("build_key") == key:
         return S["cache"]["build"]
     warnings, result = [], []
+    pcache = S.setdefault("pcache", {})   # per-design pieces survive edits to other designs (Shell Studio sets "ckey")
+    live = set()
     for bi, body in enumerate(S["bodies"]):
-        base, err = to_manifold(body)
+        if ("base", bi) not in pcache:
+            pcache[("base", bi)] = to_manifold(body)
+        live.add(("base", bi))
+        base, err = pcache[("base", bi)]
         if base is None:
             warnings.append(f"body {bi}: not a closed solid ({err}) - designs skipped on it")
             result.append([("shell", S["base_color"], body, "base")])
@@ -846,6 +996,29 @@ def build():
         recesses = []  # engraved volumes removed from the shell and from every colored piece
         tz = body.vertices
         for d in S["designs"]:
+            ck = (bi, d["ckey"]) if d.get("ckey") else None
+            if ck is not None:
+                live.add(ck)
+                if ck in pcache:
+                    cp, cr, cw = pcache[ck]
+                    pieces += [list(x) for x in cp]
+                    recesses += cr
+                    warnings += cw
+                    continue
+            n_p, n_r, n_w = len(pieces), len(recesses), len(warnings)
+            _design_pieces(d, bi, base, tz, pieces, recesses, warnings)
+            if ck is not None:
+                pcache[ck] = ([tuple(x) for x in pieces[n_p:]], recesses[n_r:], warnings[n_w:])
+        _finish_body(bi, base, pieces, recesses, result)
+    for k in [k for k in pcache if k not in live]:
+        del pcache[k]
+    S["cache"].update(build_key=key, build=(result, warnings))
+    return result, warnings
+
+
+def _design_pieces(d, bi, base, tz, pieces, recesses, warnings):
+    if True:
+        if True:
             D, U, V = frame(d["view"])
             td = tz @ D
             t_lo, t_hi = td.min() - 5, td.max() + 5
@@ -903,6 +1076,10 @@ def build():
                     warnings.append(f"design {d['id']} ({color}) doesn't touch body {bi} from view '{d['view']}'")
                     continue
                 pieces.append([color, piece, d["style"], cutter])
+
+
+def _finish_body(bi, base, pieces, recesses, result):
+    if True:
         for i in range(len(pieces)):  # later designs cover earlier ones
             for j in range(i + 1, len(pieces)):
                 if pieces[i][2] == pieces[j][2] or {pieces[i][2], pieces[j][2]} == {"inlay", "engrave"}:
@@ -927,8 +1104,6 @@ def build():
         for k, man in sorted(by_slot.items()):
             parts.append((f"design slot {k} {load_slots()[k - 1][0]}", slot_color(k), from_manifold(man), "design"))
         result.append(parts)
-    S["cache"].update(build_key=key, build=(result, warnings))
-    return result, warnings
 
 
 # ============================================================ 3MF export (Bambu/Orca project layout)

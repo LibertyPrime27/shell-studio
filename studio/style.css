@@ -147,3 +147,30 @@ details summary { cursor: pointer; color: var(--muted); margin: 6px 0; }
 #recentList .mini { padding: 0 5px; font-size: 11px; }
 .askmsg { white-space: pre-line; max-width: 420px; margin-bottom: 14px; line-height: 1.45; }
 .row.end { justify-content: flex-end; }
+
+/* menus */
+#menubar { display: flex; gap: 2px; margin-left: -6px; }
+#menubar button { background: none; border: 1px solid transparent; padding: 5px 10px; border-radius: 6px; }
+#menubar button:hover, #menubar button.open { background: var(--panel2); border-color: var(--line); }
+.menu { position: fixed; z-index: 1000; min-width: 210px; max-width: 340px; max-height: 80vh; overflow-y: auto; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; padding: 4px; box-shadow: 0 8px 28px #000a; font-size: 13px; }
+.menu .mi { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 5px; cursor: default; white-space: nowrap; }
+.menu .mi:hover, .menu .mi.open { background: var(--accent); color: #fff; }
+.menu .mi.off { opacity: .4; pointer-events: none; }
+.menu .mi .lb { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.menu .mi .ck { width: 14px; text-align: center; }
+.menu .mi .key { opacity: .65; font-size: 12px; margin-left: 18px; }
+.menu .mi .sw { width: 12px; height: 12px; border-radius: 3px; border: 1px solid #0008; display: inline-block; }
+.menu .sep { height: 1px; background: var(--line); margin: 4px 6px; }
+.menu .hd { padding: 4px 10px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.btnrow { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.btnrow button { padding: 3px 7px; }
+#decalList li.shellrow { border-top: 1px dashed var(--line); margin-top: 4px; }
+#decalList li .lock { font-size: 11px; opacity: .8; }
+#decalList li input.rename { flex: 1; min-width: 0; }
+#noSel h3 { margin-top: 0; }
+.views .seg button { white-space: nowrap; flex: none; padding: 6px 10px; }
+.projtitle { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
+.projtitle .dot { color: var(--accent); font-size: 11px; }
+.actions { flex-wrap: wrap; }
+.actions button { white-space: nowrap; }

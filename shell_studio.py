@@ -2,7 +2,7 @@
 # requires-python = ">=3.11,<3.13"
 # dependencies = ["mcp>=1.30,<2", "numpy", "trimesh>=4.4", "manifold3d>=3.0", "shapely>=2.0", "pillow>=10",
 #                 "opencv-python-headless>=4.8", "networkx", "lxml", "svgelements>=1.9",
-#                 "pywebview>=5; sys_platform == 'win32'"]
+#                 "pywebview>=5; sys_platform == 'win32' or sys_platform == 'darwin'"]
 # ///
 """Shell Studio - put designs on 3D-printable shells (made for game-controller shells, works on any
 part). Drag SVG / PNG / JPG / 3D logos onto the model, preview them projected on the surface, pick
@@ -35,17 +35,26 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 
 APP = "Shell Studio"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 FROZEN = getattr(sys, "frozen", False)
 CODE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 WEB = CODE / "studio"
 AGENT_DIR = Path.home() / ".local" / "share" / "shell-designer"  # the shell-designer MCP agent, if installed
-if FROZEN:  # installed app: keep user data in %LOCALAPPDATA%\ShellStudio
-    DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ShellStudio"
+if FROZEN:  # installed app: user data in %LOCALAPPDATA%\ShellStudio (Windows) / ~/Library/Application Support (Mac)
+    if sys.platform == "darwin":
+        DATA = Path.home() / "Library" / "Application Support" / "ShellStudio"
+    elif os.name == "nt":
+        DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ShellStudio"
+    else:
+        DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "ShellStudio"
     # filament slots + printer live in one file shared with the local shell-designer agent when it exists
     os.environ.setdefault("SD_CONFIG_FILE", str((AGENT_DIR if AGENT_DIR.is_dir() else DATA) / "sd_config.json"))
 else:       # running from source next to sd_impl.py (shares filament slots with the shell-designer MCP)
     DATA = CODE / "studio_data"
+if "--selftest" in sys.argv:   # never touch the user's own projects and settings
+    import tempfile
+    DATA = Path(tempfile.mkdtemp(prefix="shellstudio-selftest-"))
+    os.environ["SD_CONFIG_FILE"] = str(DATA / "sd_config.json")
 ASSETS, MODELS, PROJECTS = DATA / "assets", DATA / "models", DATA / "projects"
 for _d in (DATA, ASSETS, MODELS, PROJECTS):
     _d.mkdir(parents=True, exist_ok=True)
@@ -92,6 +101,20 @@ REF_W = 100.0  # shapes are sent to the browser at this frame width (mm); the br
 SHAPE_CACHE: dict = {}
 MESH_CACHE: dict = {}
 EXCL_CACHE: dict = {}
+SRC_CACHE: dict = {}     # design file -> layers at a width (parsing big SVGs is slow)
+GEOM_CACHE: dict = {}    # placed design with hole handling -> (layers, overlap)
+WALL_CACHE: dict = {}
+
+
+def _memo(cache: dict, key, fn, limit=160):
+    if key in cache:
+        cache[key] = cache.pop(key)      # keep recently used entries
+        return cache[key]
+    v = fn()
+    cache[key] = v
+    while len(cache) > limit:
+        cache.pop(next(iter(cache)))
+    return v
 DEFAULT_SETTINGS = {"hole_mode": "cut", "clearance": 1.0, "rim_mode": "around", "hole_walls": False, "layer_height": 0.2,
                     "default_depth": 0.6, "ask_finish": True, "default_finish": "inlay", "printer": "bambu"}
 
@@ -210,6 +233,13 @@ def paint_geometry(dec: dict):
 
 
 def source_layers(dec: dict, width_mm: float):
+    key = json.dumps([dec["kind"], dec.get("asset"), dec.get("params", {}), dec.get("color_mode", "match"),
+                      dec.get("strokes"), dec.get("base_w"), dec.get("base_h"), round(float(width_mm), 3),
+                      eng().load_slots()], sort_keys=True)
+    return _memo(SRC_CACHE, key, lambda: _source_layers(dec, width_mm))
+
+
+def _source_layers(dec: dict, width_mm: float):
     """Layers for a decal at a frame width, centered on 0,0 -> (layers, frame_w, frame_h).
     color_mode: 'match' = snap file colors to the loaded filaments, 'keep' = keep the file's colors
     (must be repainted before export), 'one' = everything in params.color."""
@@ -441,7 +471,21 @@ def clean(g):
     return unary_union([p for p in polys if p.area > 0.4])
 
 
+def _geom_key(dec, st):
+    return json.dumps([{k: v for k, v in dec.items() if k not in ("id", "name", "hidden", "depth", "floor", "relief", "width0", "locked")},
+                       st.get("hole_mode"), st.get("clearance"), st.get("rim_mode"), st.get("hole_walls"),
+                       st.get("rim_overrides"), eng().load_slots()], sort_keys=True, default=str)
+
+
 def decal_geometry(dec, st):
+    return _memo(GEOM_CACHE, _geom_key(dec, st), lambda: _decal_geometry(dec, st))
+
+
+def decal_walls(dec, st, layers):
+    return _memo(WALL_CACHE, _geom_key(dec, st), lambda: wall_layers(layers, dec["view"], st))
+
+
+def _decal_geometry(dec, st):
     """Final placed layers with hole handling applied -> (layers, overlap_mm2)."""
     layers, _, _ = source_layers(dec, float(dec["width"]))
     layers = place_layers(apply_fills(recolor(layers, dec), dec, float(dec["width"])), dec)
@@ -466,12 +510,13 @@ def decal_geometry(dec, st):
 
 
 def prepare_designs(proj: dict, st: dict, strict: bool = False) -> list[str]:
-    """Load the project's designs into the engine. Returns notes for the user."""
+    """Load the project's designs into the engine. Returns notes for the user.
+    When nothing changed since the last call, the engine keeps its built parts (Real 3D -> Export is instant)."""
     m = eng()
     m.need_model()
-    m.clear_designs()
-    m.set_base_color(proj.get("base_color") or m.load_slots()[-1][1])
-    notes = []
+    base_color = proj.get("base_color") or m.load_slots()[-1][1]
+    notes, adds, sig = [], [], hashlib.sha1()
+    sig.update(json.dumps([STATE.get("model_path"), proj.get("orient"), base_color, m.load_slots()], default=str).encode())
     for dec in proj.get("decals", []):
         if dec.get("hidden"):
             continue
@@ -482,10 +527,9 @@ def prepare_designs(proj: dict, st: dict, strict: bool = False) -> list[str]:
             if strict:
                 raise ValueError(f'"{label}" still has colors that aren\'t loaded filaments ({", ".join(bad)}). '
                                  "Repaint them with the bucket, pick a slot under Colors, or switch it to 'Match my filaments'.")
-            m_ = eng()
-            layers = [(m_.slot_color(m_.slot_index(c)), g) for c, g in layers]
+            layers = [(m.slot_color(m.slot_index(c)), g) for c, g in layers]
             notes.append(f"{label}: colors {', '.join(bad)} need repainting (shown as nearest filament)")
-        walls = wall_layers(layers, dec["view"], st) if colored_style(dec) else []
+        walls = decal_walls(dec, st, layers) if colored_style(dec) else []
         if ov > 0.05:
             notes.append(f"{label}: {ov:.1f} mm² over holes" + (" was left blank" if st["hole_mode"] == "cut" else " (warn mode - kept)"))
         if not layers:
@@ -493,21 +537,45 @@ def prepare_designs(proj: dict, st: dict, strict: bool = False) -> list[str]:
             continue
         style = dec.get("style", "inlay")
         depth = float(dec.get("depth", st["default_depth"]))
-        m._add_design(dec["kind"], label, dec["view"], layers, style, depth,
-                      bool(dec.get("fill", True)), float(dec.get("floor", 0.6)))
-        if walls:
-            m._add_design(dec["kind"], label + " (hole walls)", dec["view"], walls, "through", 1.0)
+        relief = None
         if dec["kind"] == "mesh" and style == "raised" and dec.get("relief", True):
             md = mesh_design(dec["asset"])
-            s = float(dec["width"]) / md["frame_w"]
-            m.S["designs"][-1]["relief"] = {"img": md["relief"], "fw": md["frame_w"] * s, "fh": md["frame_h"] * s,
-                                            "u": float(dec["u"]), "v": float(dec["v"]),
-                                            "rot": float(dec.get("rot", 0)), "mirror": bool(dec.get("mirror"))}
+            k = float(dec["width"]) / md["frame_w"]
+            relief = {"img": md["relief"], "fw": md["frame_w"] * k, "fh": md["frame_h"] * k,
+                      "u": float(dec["u"]), "v": float(dec["v"]),
+                      "rot": float(dec.get("rot", 0)), "mirror": bool(dec.get("mirror"))}
+        ck = hashlib.sha1(json.dumps([dec["kind"], dec["view"], style, depth, bool(dec.get("fill", True)), float(dec.get("floor", 0.6)),
+                                      _geom_key(dec, st), bool(relief), bad]).encode()).hexdigest()
+        adds.append((dec["kind"], label, dec["view"], layers, style, depth, bool(dec.get("fill", True)),
+                     float(dec.get("floor", 0.6)), walls, relief, ck))
+        sig.update(ck.encode())
+    key = sig.hexdigest()
+    if STATE.get("prep_key") == key and m.S.get("studio_key") == key:
+        return notes
+    m.clear_designs()
+    m.set_base_color(base_color)
+    for kind, label, view, layers, style, depth, fill, floor, walls, relief, ck in adds:
+        m._add_design(kind, label, view, layers, style, depth, fill, floor)
+        m.S["designs"][-1]["ckey"] = ck
+        if relief:
+            m.S["designs"][-1]["relief"] = relief
+        if walls:
+            m._add_design(kind, label + " (hole walls)", view, walls, "through", 1.0)
+            m.S["designs"][-1]["ckey"] = ck + "w"
+    STATE["prep_key"] = key
+    m.S["studio_key"] = key
     return notes
 
 
 def reset_caches():
     EXCL_CACHE.clear()
+    GEOM_CACHE.clear()
+    WALL_CACHE.clear()
+    STATE.pop("prep_key", None)
+    try:
+        eng().S.pop("pcache", None)
+    except Exception:
+        pass
 
 
 # ------------------------------------------------------------------ API
@@ -1048,13 +1116,10 @@ def api_check(_q, b):
         eng().need_model()
         for dec in proj.get("decals", []):
             try:
-                layers, _, _ = source_layers(dec, float(dec["width"]))
-                layers = place_layers(layers, dec)
-                ex = exclusion(dec["view"], st)
-                out[dec["id"]] = {"overlap_mm2": round(sum(g.intersection(ex).area for _, g in layers), 2) if ex is not None else 0.0}
+                fl, ov = decal_geometry(dec, st)
+                out[dec["id"]] = {"overlap_mm2": round(ov, 2)}
                 if walls_on(st) and colored_style(dec) and not dec.get("hidden"):
-                    fl, _ = decal_geometry(dec, st)
-                    out[dec["id"]]["walls"] = [{"color": c, "polys": geom_to_json(w, 0.05)} for c, w in wall_layers(fl, dec["view"], st)]
+                    out[dec["id"]]["walls"] = [{"color": c, "polys": geom_to_json(w, 0.05)} for c, w in decal_walls(dec, st, fl)]
             except Exception as e:
                 out[dec["id"]] = {"error": str(e)}
     return out
@@ -1077,6 +1142,8 @@ def api_slots(_q, b):
         m = eng()
         r = m._set_slots(b["colors"], b.get("names"))
         SHAPE_CACHE.clear()
+        SRC_CACHE.clear()
+        reset_caches()
         return {"slots": m.load_slots(), "result": r}
 
 
@@ -1120,14 +1187,27 @@ def api_ai_install(_q, b):
     return {**r, "apps": ai_apps.detect()}
 
 
+REPO_URL = "https://github.com/LibertyPrime27/shell-studio"
+
+
+def api_open_url(_q, b):
+    import webbrowser
+    webbrowser.open({"repo": REPO_URL, "issues": REPO_URL + "/issues", "releases": REPO_URL + "/releases"}[b.get("which", "repo")])
+    return {"ok": True}
+
+
 def api_open_folder(_q, b):
+    import subprocess
     p = Path(b["path"])
     if os.name == "nt":
-        import subprocess
         if p.is_file():
             subprocess.Popen(["explorer", "/select,", str(p)])
         else:
             os.startfile(str(p if p.is_dir() else p.parent))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(p)] if p.exists() else ["open", str(p.parent)])
+    else:
+        subprocess.Popen(["xdg-open", str(p if p.is_dir() else p.parent)])
     return {"ok": True}
 
 
@@ -1140,7 +1220,8 @@ ROUTES_JSON = {"/api/load_model": api_load_model, "/api/shapes": api_shapes, "/a
                "/api/save_dialog": api_save_dialog, "/api/preview_svg": api_preview_svg, "/api/split": api_split,
                "/api/ai_install": api_ai_install, "/api/project_save": api_project_save,
                "/api/project_open": api_project_open, "/api/project_dialog": api_project_dialog,
-               "/api/recent_remove": api_recent_remove, "/api/inbox": api_inbox}
+               "/api/recent_remove": api_recent_remove, "/api/inbox": api_inbox,
+               "/api/open_url": api_open_url}
 ROUTES_RAW = {"/api/asset": api_asset, "/api/upload_model": api_upload_model, "/api/project_upload": api_project_upload}
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css",
         ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -1259,9 +1340,70 @@ def run_mcp():
     shell_designer.mcp.run(transport="stdio")
 
 
+def selftest(out: str | None) -> int:
+    """Used by the release build: checks that the packaged app can load a shell, trace a picture, build and export."""
+    import tempfile
+    lines, ok = [], True
+    try:
+        samples = next((d for d in [CODE / "samples", Path.cwd() / "samples", Path(sys.executable).parent / "samples"] if d.is_dir()), None)
+        if samples is None:
+            raise RuntimeError("samples folder not found")
+        tmp = Path(tempfile.mkdtemp())
+        with LOCK:
+            r = _open_model(str(samples / "demo_shell.stl"))
+        lines.append(f"model: {r['loaded']}")
+        m = eng()
+        det = se.detect_image_colors(m, str(samples / "three_color.png"))
+        svg, layers, fw, fh = se.trace_image(m, str(samples / "three_color.png"), det["count"], True, 128, False, 0, 100.0, None, False)
+        lines.append(f"trace: {det['count']} colors, {len(svg)} bytes")
+        assert det["count"] == 3, det
+        aid = "selftest"
+        (ASSETS / (aid + ".svg")).write_text(svg, encoding="utf-8")
+        info = api_view_info({"view": ["top"]}, None)
+        cu, cv = (info["bounds"][0] + info["bounds"][2]) / 2, (info["bounds"][1] + info["bounds"][3]) / 2
+        proj = {"model_path": STATE["model_path"], "base_color": m.load_slots()[-1][1], "export_path": str(tmp / "selftest.3mf"),
+                "decals": [{"id": "a", "kind": "svg", "asset": aid, "name": "logo", "view": "top", "u": cu, "v": cv, "width": 30.0,
+                            "rot": 0, "style": "inlay", "depth": 0.6, "fill": True, "floor": 0.6, "color_mode": "match", "colors": {}, "fills": []},
+                           {"id": "b", "kind": "text", "name": "T", "params": {"text": "OK", "color": m.load_slots()[0][1]}, "view": "top",
+                            "u": cu, "v": cv - 22, "width": 20.0, "rot": 0, "style": "engrave", "depth": 0.8, "fill": True, "floor": 0.6,
+                            "color_mode": "match", "colors": {}, "fills": []}]}
+        e = api_export({}, {"project": proj, "settings": {}})
+        parts = [p["part"] for o in e["objects"] for p in o["parts"]]
+        lines.append(f"export: {e['saved']} parts={parts}")
+        assert len(parts) >= 2 and Path(e["saved"]).stat().st_size > 1000
+        pf = api_project_save({}, {"project": proj, "path": str(tmp / "selftest.shellproj")})
+        back = _open_project_file(Path(pf["path"]))
+        assert len(back["project"]["decals"]) == 2
+        lines.append("project save/open: ok")
+        import shell_designer  # noqa: F401  (the MCP tools)
+        lines.append("mcp module: ok")
+        try:
+            import webview  # noqa: F401
+            lines.append("native window module: ok")
+        except Exception as ex:
+            lines.append(f"native window module missing ({ex}) - the app would open in the browser")
+            ok = ok and sys.platform not in ("win32", "darwin")
+        lines.append(f"ai apps found: {[a['name'] for a in ai_apps.detect() if a['found']]}")
+    except Exception:
+        ok = False
+        lines.append("FAILED:\n" + traceback.format_exc())
+    lines.append("SELFTEST " + ("PASSED" if ok else "FAILED"))
+    text = "\n".join(lines)
+    if out:
+        Path(out).write_text(text, encoding="utf-8")
+    try:
+        print(text)
+    except Exception:
+        pass
+    return 0 if ok else 1
+
+
 def main():
     if "--mcp" in sys.argv:
         return run_mcp()
+    if "--selftest" in sys.argv:
+        i = sys.argv.index("--selftest")
+        sys.exit(selftest(sys.argv[i + 1] if len(sys.argv) > i + 1 else None))
     log.info("starting %s %s (frozen=%s) data=%s", APP, VERSION, FROZEN, DATA)
     proj_arg = next((a for a in sys.argv[1:] if a.lower().endswith("." + PROJ_EXT) and Path(a).is_file()), None)
     if proj_arg and hand_to_running(proj_arg):
@@ -1287,7 +1429,7 @@ def main():
     use_window = "--browser" not in sys.argv and "--no-window" not in sys.argv
     if use_window:
         try:
-            import webview  # native window (Edge WebView2 on Windows)
+            import webview  # native window (Edge WebView2 on Windows, WebKit on Mac)
         except Exception as e:
             log.info("no native window (%s) - using the browser", e)
             use_window = False

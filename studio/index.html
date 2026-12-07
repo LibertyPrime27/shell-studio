@@ -12,7 +12,11 @@
 </head>
 <body>
 <header>
-  <div class="brand"><img src="icon.svg" alt=""> Shell Studio <span id="projTitle" class="projtitle"></span></div>
+  <div class="brand"><img src="icon.svg" alt=""> Shell Studio</div>
+  <nav id="menubar">
+    <button data-menu="file">File</button><button data-menu="edit">Edit</button><button data-menu="view">View</button><button data-menu="help">Help</button>
+  </nav>
+  <span id="projTitle" class="projtitle" title="Current project"></span>
   <div class="views">
     <span class="lbl">Camera</span>
     <button data-view="top">Top</button><button data-view="front">Front</button><button data-view="back">Back</button>
@@ -27,24 +31,14 @@
   <div class="export">
     <button id="aiBtn" title="Connect Shell Studio's tools to Claude, LM Studio, Cursor and other AI apps">AI apps</button>
     <span id="lastExport" class="muted small"></span>
+    <button id="saveBtn" title="Save this project so you can reopen it later (Ctrl+S)">Save</button>
     <button id="exportBtn" class="primary" title="Choose where to save the multi-color 3MF">Export 3MF…</button>
   </div>
 </header>
 
 <main>
   <aside id="left">
-    <section id="projBox">
-      <h3>Project</h3>
-      <div id="projName" class="projname"></div>
-      <div class="row wrap">
-        <button id="projNew" title="Start a new project on this shell">New</button>
-        <button id="projOpen" title="Open a saved project (Ctrl+O)">Open…</button>
-        <button id="projSave" class="primary" title="Save the shell, every design and the settings to one project file you can reopen later (Ctrl+S)">Save</button>
-        <button id="projSaveAs" title="Save a copy under a new name (Ctrl+Shift+S)">Save as…</button>
-      </div>
-      <details id="recentBox"><summary>Recent projects</summary><ul id="recentList"></ul></details>
-      <input type="file" id="projFile" accept=".shellproj" hidden>
-    </section>
+    <input type="file" id="projFile" accept=".shellproj" hidden>
 
     <section>
       <h3>Shell / part</h3>
@@ -115,7 +109,7 @@
     </section>
 
     <section class="grow">
-      <h3>Designs <span class="muted small">(lower = on top)</span></h3>
+      <h3 title="Lower in the list = printed on top. Right-click a layer for more. Double-click to rename.">Layers <span class="muted small">(lower = on top)</span></h3>
       <ul id="decalList"></ul>
     </section>
   </aside>
@@ -138,14 +132,20 @@
     </div>
     <div id="emptyMsg">Import a shell or part to decorate (button on the left, or drop an STL / OBJ / 3MF here)</div>
     <div id="xrayLegend" hidden></div>
-    <div id="help">Left-drag: rotate · Right-drag: pan · Wheel: zoom · Drag a design to move it · Corner squares: resize · Round knob: rotate<br>
-      Shift/Ctrl+click: select several · Ctrl+A: all · arrows nudge · R rotate · +/− resize · Ctrl+D duplicate · Del remove · Ctrl+Z undo · X x-ray<br>
-      Paint tools: left-drag paints · right-drag rotates the view · middle-drag pans</div>
+    <div id="help">Left-drag: rotate view · Right-drag: pan · Wheel: zoom · Drag a design to move it · Corner squares: resize · Round knob: rotate<br>
+      Right-click a design or layer: all options · Shift/Ctrl+click: select several (they move, resize and rotate together) · Ctrl+A: all<br>
+      Arrows nudge · R rotate · +/− resize · [ ] order · F2 rename · Ctrl+D duplicate · Del remove · Ctrl+Z undo · Ctrl+S save · Ctrl+E export<br>
+      Paint tools (B brush, P pencil, G bucket, E eraser): left-drag paints on the model · right-drag rotates the view</div>
     <div id="busy" hidden>Working…</div>
   </div>
 
   <aside id="right">
-    <div id="noSel" class="muted">Select a design to edit it.</div>
+    <div id="noSel">
+      <h3>Shell</h3>
+      <div id="shellInfo" class="muted small"></div>
+      <label class="field" id="shellColorField">Prints in <select id="shellColor"></select></label>
+      <div class="muted small" style="margin-top:14px">Click a design on the model or in the Layers list to edit it. Shift/Ctrl+click selects several. Right-click for more options.</div>
+    </div>
     <div id="props" hidden>
       <h3 id="propTitle">Design</h3>
       <div id="groupInfo" class="muted small" hidden></div>
@@ -155,12 +155,17 @@
         <select id="pUnit"><option value="mm">mm</option><option value="in">in</option></select></div>
       <label class="field">Scale <input id="pScale" type="number" min="1" max="5000" step="1"> % <span class="muted small">of original</span></label>
       <label class="field">Rotation <input id="pRot" type="number" step="0.5"> °</label>
-      <div class="rotbtns"><button data-r="-90">−90°</button><button data-r="-15">−15°</button><button data-r="-1">−1°</button><button data-r="1">+1°</button><button data-r="15">+15°</button><button data-r="90">+90°</button></div>
       <label class="field check"><input id="pMirror" type="checkbox"> Mirror</label>
       <label class="field">Projected from <select id="pView">
         <option value="top">top</option><option value="front">front</option><option value="back">back</option>
         <option value="left">left</option><option value="right">right</option><option value="bottom">bottom</option></select></label>
       </div>
+      <div id="groupTools" hidden>
+        <div class="field">Resize all <span class="btnrow"><button data-gs="0.9">−10%</button><button data-gs="0.99">−1%</button><button data-gs="1.01">+1%</button><button data-gs="1.1">+10%</button></span></div>
+        <div class="field">Align <span class="btnrow"><button data-al="l" title="Left edges">⇤</button><button data-al="h" title="Centers (left-right)">↔</button><button data-al="r" title="Right edges">⇥</button><button data-al="t" title="Top edges">⤒</button><button data-al="v" title="Centers (up-down)">↕</button><button data-al="b" title="Bottom edges">⤓</button></span></div>
+      </div>
+      <div class="rotbtns"><button data-r="-90">−90°</button><button data-r="-15">−15°</button><button data-r="-1">−1°</button><button data-r="1">+1°</button><button data-r="15">+15°</button><button data-r="90">+90°</button></div>
+      <div class="row"><button id="centerBtn" title="Move to the middle of the shell (this side)">Center on shell</button><button id="lockBtn" title="Locked designs can't be moved by accident">Lock</button></div>
 
       <h4>Finish</h4>
       <div class="seg" id="pStyle">
