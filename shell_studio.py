@@ -68,6 +68,30 @@ logging.basicConfig(filename=str(DATA / "launch.log"), level=logging.INFO, forma
 log = logging.getLogger("studio")
 sys.excepthook = lambda t, v, tb: log.error("CRASH:\n" + "".join(traceback.format_exception(t, v, tb)))
 
+
+
+def _load_cv2_directly():
+    """Mac app bundles: OpenCV's loader looks for its binary in Contents/Resources/cv2 while the app keeps it in
+    Contents/Frameworks/cv2, and fails with 'recursion is detected'. Load the binary module ourselves instead."""
+    if not (FROZEN and sys.platform == "darwin") or "cv2" in sys.modules:
+        return
+    import importlib.util
+    base = Path(getattr(sys, "_MEIPASS", "."))
+    for root in (base, base.parent / "Frameworks", base.parent / "Resources"):
+        for so in sorted((root / "cv2").glob("cv2*.so")):
+            try:
+                spec = importlib.util.spec_from_file_location("cv2", str(so.resolve()))
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["cv2"] = mod
+                spec.loader.exec_module(mod)
+                log.info("cv2 loaded from %s", so)
+                return
+            except Exception as e:
+                sys.modules.pop("cv2", None)
+                log.warning("cv2 direct load failed (%s): %s", so, e)
+
+
+_load_cv2_directly()
 LOCK = threading.RLock()
 STATE: dict = {}
 _mod = None
